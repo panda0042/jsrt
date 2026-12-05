@@ -32,7 +32,7 @@ The builder applies these files from `native/engine/` with `--fuzz=0`:
 
 | Patch | Purpose |
 | --- | --- |
-| `webkitgtk-2.54.1.patch` | Connect the matching module, Worker, and clone host ABI |
+| `webkitgtk-2.54.1.patch` | Connect the matching module, Worker, and clone host ABI and supply direct JIT header dependencies |
 | `module-output.patch` | Isolate engine module output |
 | `synthetic-modules.patch` | Connect built-in, CommonJS, and JSON synthetic modules |
 
