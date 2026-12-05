@@ -1,0 +1,1206 @@
+// WHATWG WebSocket client bindings. The owner thread dispatches every JS event.
+import("std::mem::layout")::{size_of};
+import("std::mem::alloc")::{mem_alloc, mem_alloc_zeroed, mem_free};
+import("std::mem::ops")::{mem_copy, mem_set};
+import("std::mem::cstr")::{mem_eq_cstr};
+import("std::time::clock")::{time_now_monotonic_ns};
+import("std::sys::socket")::{PollFd};
+import("./context_state")::{WEBSOCKET_SLOT, allocate_context_slot, context_slot, release_context_slot};
+import("./config")::{URL_CAP, WEBSOCKET_LIMIT, WEBSOCKET_MESSAGE_LIMIT, WEBSOCKET_PROTOCOL_LIMIT,
+    WEBSOCKET_PROTOCOL_BYTES, WEBSOCKET_PROTOCOL_HEADER_BYTES, WEBSOCKET_CLOSE_REPLY_STEPS};
+import("./values")::{get, put, text, plain, define, define_key, getter, accessor, capture, fail, coerce_number};
+import("./collections")::{weak_map, weak_get, weak_set, integer, set_integer, at, length};
+import("./web_support")::{dom_text, usv_text, iterable_list, public_constructor, readonly, source_bytes, apply};
+import("./web_events")::{event_target_parent, initialize_event_target, event_listener, dispatch_event,
+    dispatch_observed_event, make_host_event};
+import("./web_objects")::{blob_byte_view, blob_from_byte_view};
+import("./buffer_core")::{buffer_from_bytes, byte_view_length, copy_byte_view};
+import("./byte_codec")::{encode_utf8, decode_utf8_strict};
+import("./url_core")::{parse_url};
+import("./async_fs")::{async_pending, file_completion_fd, file_completions_ready};
+import("./network")::{network_active, network_fd, network_timeout};
+import("./network_deadlines")::{earliest};
+import("./config")::{WEBSOCKET_SERVER_LIMIT};
+import("./websocket_peer")::{WebSocketPeer, send_peer, close_peer, peer_is_closing, peer_buffered, WS_PEER_TEXT,
+    WS_PEER_BINARY, WS_PEER_INTERNAL_ERROR};
+import("./websocket_transport")::{WebSocketConnection, start_connection, finish_handshake, detach_connection, dispose_connection,
+    enqueue_message, request_close, close_exchange_complete, wants_write, wants_read, flush_connection, receive_connection, token_present,
+    WS_TEXT, WS_BINARY, IO_PROGRESS, IO_MESSAGE, IO_CLOSE, IO_TOO_LARGE, IO_PROTOCOL_ERROR,
+    CLOSE_PAYLOAD_BYTES};
+
+
+extern(c, "wr_context_global") fun global(ctx: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_function") fun function(ctx: ptr<u8>, name: ptr<u8>, cb: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_object") fun object(ctx: ptr<u8>, cls: ptr<u8>, data: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_type") fun kind(ctx: ptr<u8>, value: ptr<u8>) -> i32;
+extern(c, "wr_equal") fun equal(ctx: ptr<u8>, a: ptr<u8>, b: ptr<u8>) -> bool;
+extern(c, "wr_callable") fun callable(ctx: ptr<u8>, value: ptr<u8>) -> bool;
+extern(c, "wr_undefined") fun undefined(ctx: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_null") fun js_null(ctx: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_number") fun number(ctx: ptr<u8>, value: f64) -> ptr<u8>;
+extern(c, "wr_boolean") fun boolean(ctx: ptr<u8>, value: bool) -> ptr<u8>;
+extern(c, "wr_to_boolean") fun truth(ctx: ptr<u8>, value: ptr<u8>) -> bool;
+extern(c, "wr_string_utf8") fun utf8(value: str) -> ptr<u8>;
+extern(c, "wr_string_length") fun string_length(value: ptr<u8>) -> i64;
+extern(c, "wr_to_string") fun stringify(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8>;
+extern(c, "wr_string_release") fun release(value: ptr<u8>);
+extern(c, "wr_set_prototype") fun prototype(ctx: ptr<u8>, value: ptr<u8>, parent: ptr<u8>);
+extern(c, "wr_protect") fun protect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_unprotect") fun unprotect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_construct") fun construct(ctx: ptr<u8>, ctor: ptr<u8>, count: i64, args: ptr<ptr<u8>>,
+    ex: ptr<ptr<u8>>) -> ptr<u8>;
+extern(c, "wr_typed_buffer") fun backing(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8>;
+extern(c, "jsrt_websocket_callback") fun callback(constructing: i32) -> ptr<u8>;
+extern(c, "curl_multi_init") fun multi_init() -> ptr<u8>;
+extern(c, "curl_multi_perform") fun multi_perform(multi: ptr<u8>, running: ptr<i32>) -> i32;
+extern(c, "curl_multi_cleanup") fun multi_cleanup(multi: ptr<u8>) -> i32;
+extern(c, "jsrt_curl_message") fun multi_message(multi: ptr<u8>, result: ptr<i32>) -> ptr<u8>;
+extern(c, "jsrt_curl_poll_fds") fun multi_poll(multi: ptr<u8>, fds: ptr<PollFd>, count: u32, timeout: i32) -> i32;
+extern(c, "fmod") fun float_mod(value: f64, divisor: f64) -> f64;
+extern(c, "trunc") fun float_truncate(value: f64) -> f64;
+
+const CONNECTING: i64 = 0;
+const OPEN: i64 = 1;
+const CLOSING: i64 = 2;
+const CLOSED: i64 = 3;
+const WS_CLASS: i64 = 0;
+const MESSAGE_CLASS: i64 = 1;
+const CLOSE_CLASS: i64 = 2;
+const SEND: i64 = 0;
+const CLOSE: i64 = 1;
+const URL: i64 = 2;
+const READY_STATE: i64 = 3;
+const BUFFERED_AMOUNT: i64 = 4;
+const EXTENSIONS: i64 = 5;
+const PROTOCOL: i64 = 6;
+const BINARY_TYPE: i64 = 7;
+const SET_BINARY_TYPE: i64 = 8;
+const HANDLER_GET: i64 = 9;
+const HANDLER_SET: i64 = 13;
+const HANDLER_CALL: i64 = 17;
+const METHOD_COUNT: i64 = 21;
+
+struct State {
+    multi: ptr<u8>;
+    connections: ptr<WebSocketConnection>;
+    active: i64;
+    states: ptr<u8>;
+    dom_exception: ptr<u8>;
+    ctors: array<ptr<u8>, 3>;
+    parents: array<ptr<u8>, 3>;
+    methods: array<ptr<u8>, 21>;
+    peers: ptr<ptr<WebSocketPeer>>;
+}
+fun state(ctx: ptr<u8>) -> ptr<State> {
+    return context_slot(ctx, WEBSOCKET_SLOT) as ptr<State>;
+}
+
+fun dom_error(ctx: ptr<u8>, name: str, message: str, ex: ptr<ptr<u8>>) {
+    if (deref ex != null) {
+        return;
+    }
+    var s: ptr<State> = state(ctx);
+    var args: array<ptr<u8>, 2> = [text(ctx, message), null];
+    protect(ctx, args[0]);
+    args[1] = text(ctx, name);
+    protect(ctx, args[1]);
+    var error: ptr<u8> = construct(ctx, deref s.dom_exception, 2, &args[0], ex);
+    if (deref ex == null) {
+        deref ex = error;
+    }
+    unprotect(ctx, args[1]);
+    unprotect(ctx, args[0]);
+}
+
+fun record(ctx: ptr<u8>, owner: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var s: ptr<State> = state(ctx);
+    var r: ptr<u8> = undefined(ctx);
+    if (kind(ctx, owner) == 5) {
+        r = weak_get(ctx, deref s.states, owner, ex);
+    }
+    if (kind(ctx, r) != 5) {
+        fail(ctx, ex, 1, "invalid WebSocket receiver");
+    }
+    return r;
+}
+
+fun free_slot(ctx: ptr<u8>, s: ptr<State>, c: ptr<WebSocketConnection>) {
+    dispose_connection(c, deref s.multi);
+    if (deref c.owner != null) {
+        unprotect(ctx, deref c.owner);
+    }
+    mem_set(c as ptr<u8>, 0, size_of<WebSocketConnection>() as i64);
+    deref s.active -= 1;
+}
+
+pub fun protocol_token(octet: u8) -> bool {
+    return (octet >= 48 && octet <= 57) || (octet >= 65 && octet <= 90) ||
+        (octet >= 97 && octet <= 122) || octet == 33 || octet == 35 || octet == 36 ||
+        octet == 37 || octet == 38 || octet == 39 || octet == 42 || octet == 43 ||
+        octet == 45 || octet == 46 || octet == 94 || octet == 95 || octet == 96 ||
+        octet == 124 || octet == 126;
+}
+
+fun append_offer(ctx: ptr<u8>, value: ptr<u8>, destination: ptr<u8>, used: i64, ex: ptr<ptr<u8>>) -> i64 {
+    var token: ptr<u8> = dom_text(ctx, value, ex);
+    if (deref ex != null) {
+        return -1;
+    }
+    var bytes: array<u8, 256>;
+    var conversion: ptr<u8> = null;
+    var count: i64 = encode_utf8(ctx, token, &bytes[0], WEBSOCKET_PROTOCOL_BYTES + 1, false, &conversion);
+    var valid: bool = count > 0;
+    for (var i: i64 = 0; i < count && valid; i++) {
+        valid = protocol_token(bytes[i]);
+    }
+    if (!valid || token_present(destination, &bytes[0], count, false)) {
+        dom_error(ctx, "SyntaxError", "invalid or duplicate WebSocket subprotocol", ex);
+        return -1;
+    }
+    if (used > 0) {
+        if (used + count + 2 > WEBSOCKET_PROTOCOL_HEADER_BYTES) {
+            fail(ctx, ex, 2, "WebSocket subprotocol header exceeds limit");
+            return -1;
+        }
+        destination[used] = 44;
+        destination[used + 1] = 32;
+        used += 2;
+    }
+    mem_copy(destination + used, &bytes[0], count + 1);
+    return used + count;
+}
+
+pub fun read_offers(ctx: ptr<u8>, value: ptr<u8>, destination: ptr<u8>, strict: bool, ex: ptr<ptr<u8>>) -> i64 {
+    destination[0] = 0;
+    if (kind(ctx, value) == 0) {
+        return 0;
+    }
+    if (kind(ctx, value) != 5) {
+        if (strict && kind(ctx, value) != 4) {
+            fail(ctx, ex, 1, "WebSocket protocols must be a string or an iterable of strings");
+            return -1;
+        }
+        return append_offer(ctx, value, destination, 0, ex);
+    }
+    var items: ptr<u8> = iterable_list(ctx, value, WEBSOCKET_PROTOCOL_LIMIT, ex);
+    if (deref ex != null) {
+        return -1;
+    }
+    protect(ctx, items);
+    var count: i64 = length(ctx, items, ex);
+    var used: i64 = 0;
+    for (var i: i64 = 0; i < count && deref ex == null; i++) {
+        var item: ptr<u8> = at(ctx, items, i, ex);
+        if (deref ex != null) {
+            break;
+        }
+        if (strict && kind(ctx, item) != 4) {
+            fail(ctx, ex, 1, "WebSocket protocols must be strings");
+            break;
+        }
+        used = append_offer(ctx, item, destination, used, ex);
+    }
+    unprotect(ctx, items);
+    return used;
+}
+
+// This host has no ambient base URL. Reuse its URL parser for absolute inputs.
+fun websocket_url(ctx: ptr<u8>, source: ptr<u8>, bytes: ptr<u8>, ex: ptr<ptr<u8>>) -> i64 {
+    var parsing_error: ptr<u8> = null;
+    var parsed: ptr<u8> = parse_url(ctx, source, null, &parsing_error);
+    if (parsing_error != null) {
+        dom_error(ctx, "SyntaxError", "invalid WebSocket URL", ex);
+        return -1;
+    }
+    var count: i64 = encode_utf8(ctx, parsed, bytes, URL_CAP, false, ex);
+    if (deref ex != null || count < 0) {
+        return -1;
+    }
+    var colon: i64 = 0;
+    while (colon < count && bytes[colon] != 58) {
+        if (bytes[colon] >= 65 && bytes[colon] <= 90) {
+            bytes[colon] += 32;
+        }
+        colon += 1;
+    }
+    var http: bool = colon >= 4 && bytes[0] == 104 && bytes[1] == 116 && bytes[2] == 116 && bytes[3] == 112;
+    if (http && (colon == 4 || (colon == 5 && bytes[4] == 115))) {
+        for (var i: i64 = 2; i < count - 1; i++) {
+            bytes[i] = bytes[i + 2];
+        }
+        bytes[0] = 119;
+        bytes[1] = 115;
+        count -= 2;
+        colon -= 2;
+    }
+    if ((colon != 2 && colon != 3) || bytes[0] != 119 || bytes[1] != 115 ||
+        (colon == 3 && bytes[2] != 115) || count < colon + 4 || bytes[colon + 1] != 47 || bytes[colon + 2] != 47) {
+        dom_error(ctx, "SyntaxError", "WebSocket requires a ws or wss URL", ex);
+        return -1;
+    }
+    var origin_end: i64 = -1;
+    for (var i: i64 = colon + 3; i < count; i++) {
+        var octet: u8 = bytes[i];
+        if (origin_end < 0 && (octet == 47 || octet == 63)) {
+            origin_end = i;
+        }
+        if (octet == 35 || (octet == 64 && origin_end < 0)) {
+            dom_error(ctx, "SyntaxError", "WebSocket URL fragments and credentials are unsupported", ex);
+            return -1;
+        }
+    }
+    if (origin_end < 0) {
+        return count;
+    }
+    return origin_end;
+}
+
+fun new_socket(ctx: ptr<u8>, s: ptr<State>, c: ptr<WebSocketConnection>, slot: i64, ctor: ptr<u8>, count: i64,
+    args: ptr<ptr<u8>>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var source: ptr<u8> = dom_text(ctx, args[0], ex);
+    protect(ctx, source);
+    var offers: array<u8, 2049>;
+    var offer_length: i64 = 0;
+    offers[0] = 0;
+    if (count > 1 && deref ex == null) {
+        offer_length = read_offers(ctx, args[1], &offers[0], false, ex);
+    }
+    var url: array<u8, 8192>;
+    var origin_end: i64 = -1;
+    if (deref ex == null) {
+        origin_end = websocket_url(ctx, source, &url[0], ex);
+    }
+    unprotect(ctx, source);
+    if (deref ex != null || origin_end < 0 || offer_length < 0) {
+        return undefined(ctx);
+    }
+    var r: ptr<u8> = plain(ctx);
+    protect(ctx, r);
+    put(ctx, r, "url", text(ctx, &url[0] as str), ex);
+    var end: u8 = url[origin_end];
+    url[origin_end] = 0;
+    put(ctx, r, "origin", text(ctx, &url[0] as str), ex);
+    url[origin_end] = end;
+    put(ctx, r, "binaryType", text(ctx, "blob"), ex);
+    put(ctx, r, "protocol", text(ctx, ""), ex);
+    set_integer(ctx, r, "readyState", CONNECTING, ex);
+    set_integer(ctx, r, "discarded", 0, ex);
+    set_integer(ctx, r, "slot", slot, ex);
+    var owner: ptr<u8> = object(ctx, null, null);
+    protect(ctx, owner);
+    deref c.owner = owner;
+    prototype(ctx, owner, get(ctx, ctor, "prototype", ex));
+    initialize_event_target(ctx, owner, false, ex);
+    weak_set(ctx, deref s.states, owner, r, ex);
+    unprotect(ctx, r);
+    if (deref ex == null) {
+        if (deref s.multi == null) {
+            deref s.multi = multi_init();
+        }
+        // Deliver connection failures asynchronously, after handlers can be installed.
+        deref c.failed = deref s.multi == null || !start_connection(c, deref s.multi, &url[0], &offers[0], offer_length);
+    }
+    return owner;
+}
+
+fun narrow_code(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> i64 {
+    var n: f64 = coerce_number(ctx, value, ex);
+    if (deref ex != null || n - n != 0.0) {
+        return 0;
+    }
+    var remainder: f64 = float_mod(float_truncate(n), 65536.0);
+    if (remainder < 0.0) {
+        remainder += 65536.0;
+    }
+    return remainder as i64;
+}
+
+fun close_code(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> i64 {
+    var n: f64 = coerce_number(ctx, value, ex);
+    if (deref ex != null || n != n || n <= 0.0) {
+        return 0;
+    }
+    if (n >= 65535.0) {
+        return 65535;
+    }
+    var whole: i64 = n as i64;
+    var fraction: f64 = n - whole as f64;
+    if (fraction > 0.5 || (fraction == 0.5 && (whole & 1) != 0)) {
+        whole += 1;
+    }
+    return whole;
+}
+
+fun new_event(ctx: ptr<u8>, ctor: ptr<u8>, message: bool, count: i64, args: ptr<ptr<u8>>,
+    ex: ptr<ptr<u8>>) -> ptr<u8> {
+    if (count == 0) {
+        fail(ctx, ex, 1, "event constructor requires a type");
+        return undefined(ctx);
+    }
+    var options: ptr<u8> = undefined(ctx);
+    if (count > 1) {
+        var option_type: i32 = kind(ctx, args[1]);
+        if (option_type == 5) {
+            options = args[1];
+        } else if (option_type != 0 && option_type != 1) {
+            fail(ctx, ex, 1, "event options must be an object");
+            return undefined(ctx);
+        }
+    }
+    var owner: ptr<u8> = make_host_event(ctx, args[0], options, get(ctx, ctor, "prototype", ex), false, ex);
+    protect(ctx, owner);
+    if (message) {
+        var data: ptr<u8> = js_null(ctx);
+        if (kind(ctx, options) == 5) {
+            var entry: ptr<u8> = get(ctx, options, "data", ex);
+            if (kind(ctx, entry) != 0) {
+                data = entry;
+            }
+        }
+        readonly(ctx, owner, "data", data, ex);
+        var keys: array<str, 2> = ["origin", "lastEventId"];
+        for (var i: i64 = 0; i < 2; i++) {
+            var value: ptr<u8> = text(ctx, "");
+            if (kind(ctx, options) == 5) {
+                var entry: ptr<u8> = get(ctx, options, keys[i], ex);
+                if (kind(ctx, entry) != 0) {
+                    if (i == 0) {
+                        value = usv_text(ctx, entry, ex);
+                    } else {
+                        value = dom_text(ctx, entry, ex);
+                    }
+                }
+            }
+            readonly(ctx, owner, keys[i], value, ex);
+        }
+        readonly(ctx, owner, "source", js_null(ctx), ex);
+        readonly(ctx, owner, "ports", list_empty(ctx, ex), ex);
+    } else {
+        var clean: bool = false;
+        var code: i64 = 0;
+        var reason: ptr<u8> = text(ctx, "");
+        if (kind(ctx, options) == 5) {
+            code = narrow_code(ctx, get(ctx, options, "code", ex), ex);
+            var entry: ptr<u8> = get(ctx, options, "reason", ex);
+            if (kind(ctx, entry) != 0) {
+                reason = usv_text(ctx, entry, ex);
+            }
+            clean = truth(ctx, get(ctx, options, "wasClean", ex));
+        }
+        readonly(ctx, owner, "wasClean", boolean(ctx, clean), ex);
+        readonly(ctx, owner, "code", number(ctx, code as f64), ex);
+        readonly(ctx, owner, "reason", reason, ex);
+    }
+    unprotect(ctx, owner);
+    return owner;
+}
+
+extern(c, "wr_array") fun array(ctx: ptr<u8>, count: i64, args: ptr<ptr<u8>>, ex: ptr<ptr<u8>>) -> ptr<u8>;
+fun list_empty(ctx: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    return array(ctx, 0, null, ex);
+}
+
+export(c) fun jsrt_websocket_construct(ctx: ptr<u8>, ctor: ptr<u8>, count: i64, args: ptr<ptr<u8>>,
+    ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var s: ptr<State> = state(ctx);
+    if (equal(ctx, ctor, (deref s.ctors)[MESSAGE_CLASS]) || equal(ctx, ctor, (deref s.ctors)[CLOSE_CLASS])) {
+        return new_event(ctx, ctor, equal(ctx, ctor, (deref s.ctors)[MESSAGE_CLASS]), count, args, ex);
+    }
+    if (count == 0) {
+        fail(ctx, ex, 1, "WebSocket requires a URL");
+        return undefined(ctx);
+    }
+    for (var i: i64 = 0; i < WEBSOCKET_LIMIT; i++) {
+        var c: ptr<WebSocketConnection> = deref s.connections + i;
+        if (!deref c.reserved) {
+            // The URL and sequence conversions may construct other sockets.
+            deref c.reserved = true;
+            deref s.active += 1;
+            var owner: ptr<u8> = new_socket(ctx, s, c, i, ctor, count, args, ex);
+            if (deref ex != null || deref c.owner == null) {
+                free_slot(ctx, s, c);
+            }
+            return owner;
+        }
+    }
+    fail(ctx, ex, 2, "WebSocket connection limit exceeded");
+    return undefined(ctx);
+}
+
+fun active_connection(ctx: ptr<u8>, r: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<WebSocketConnection> {
+    var slot: i64 = integer(ctx, r, "slot", ex);
+    if (slot < 0 || slot >= WEBSOCKET_LIMIT || deref ex != null) {
+        return null;
+    }
+    var s: ptr<State> = state(ctx);
+    return deref s.connections + slot;
+}
+
+fun active_peer(ctx: ptr<u8>, r: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<WebSocketPeer> {
+    var slot: i64 = integer(ctx, r, "slot", ex) - WEBSOCKET_LIMIT;
+    if (slot < 0 || slot >= WEBSOCKET_SERVER_LIMIT || deref ex != null) {
+        return null;
+    }
+    var s: ptr<State> = state(ctx);
+    return (deref s.peers)[slot];
+}
+
+pub fun reserve_server_socket(ctx: ptr<u8>, peer: ptr<WebSocketPeer>) -> bool {
+    var s: ptr<State> = state(ctx);
+    for (var i: i64 = 0; i < WEBSOCKET_SERVER_LIMIT; i++) {
+        if ((deref s.peers)[i] == null) {
+            (deref s.peers)[i] = peer;
+            deref peer.slot = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun create_server_socket(ctx: ptr<u8>, peer: ptr<WebSocketPeer>, url: str, origin: str, protocol: str,
+    ex: ptr<ptr<u8>>) {
+    var s: ptr<State> = state(ctx);
+    var r: ptr<u8> = plain(ctx);
+    protect(ctx, r);
+    put(ctx, r, "url", text(ctx, url), ex);
+    put(ctx, r, "origin", text(ctx, origin), ex);
+    put(ctx, r, "binaryType", text(ctx, "blob"), ex);
+    put(ctx, r, "protocol", text(ctx, protocol), ex);
+    set_integer(ctx, r, "readyState", OPEN, ex);
+    set_integer(ctx, r, "discarded", 0, ex);
+    set_integer(ctx, r, "slot", WEBSOCKET_LIMIT + deref peer.slot, ex);
+    var owner: ptr<u8> = object(ctx, null, null);
+    protect(ctx, owner);
+    deref peer.owner = owner;
+    prototype(ctx, owner, (deref s.parents)[WS_CLASS]);
+    initialize_event_target(ctx, owner, false, ex);
+    weak_set(ctx, deref s.states, owner, r, ex);
+    unprotect(ctx, r);
+}
+
+pub fun mark_server_socket_closing(ctx: ptr<u8>, peer: ptr<WebSocketPeer>, ex: ptr<ptr<u8>>) {
+    if (deref peer.owner != null) {
+        var r: ptr<u8> = record(ctx, deref peer.owner, ex);
+        if (deref ex == null) {
+            set_integer(ctx, r, "readyState", CLOSING, ex);
+        }
+    }
+}
+
+pub fun fault_server_socket(ctx: ptr<u8>, owner: ptr<u8>, ex: ptr<ptr<u8>>) {
+    var r: ptr<u8> = record(ctx, owner, ex);
+    if (deref ex != null || integer(ctx, r, "readyState", ex) != OPEN) {
+        return;
+    }
+    var peer: ptr<WebSocketPeer> = active_peer(ctx, r, ex);
+    if (peer != null && deref peer.owner == owner && !peer_is_closing(peer)) {
+        deref peer.fault = WS_PEER_INTERNAL_ERROR;
+        set_integer(ctx, r, "readyState", CLOSING, ex);
+    }
+}
+
+fun send_payload(ctx: ptr<u8>, r: ptr<u8>, bytes: ptr<u8>, count: i64, flags: u32, ex: ptr<ptr<u8>>) {
+    var ready: i64 = integer(ctx, r, "readyState", ex);
+    if (ready == CONNECTING) {
+        dom_error(ctx, "InvalidStateError", "WebSocket is still connecting", ex);
+    } else if (ready != OPEN) {
+        var old: i64 = integer(ctx, r, "discarded", ex);
+        if (old <= 9007199254740991 - count) {
+            set_integer(ctx, r, "discarded", old + count, ex);
+        }
+    } else {
+        var peer: ptr<WebSocketPeer> = active_peer(ctx, r, ex);
+        if (peer != null) {
+            var opcode: i32 = WS_PEER_BINARY;
+            if (flags == WS_TEXT) {
+                opcode = WS_PEER_TEXT;
+            }
+            if (!send_peer(peer, bytes, count, opcode)) {
+                set_integer(ctx, r, "discarded", integer(ctx, r, "discarded", ex) + count, ex);
+                set_integer(ctx, r, "readyState", CLOSING, ex);
+            }
+            return;
+        }
+        var c: ptr<WebSocketConnection> = active_connection(ctx, r, ex);
+        if (c != null && !enqueue_message(c, bytes, count, flags)) {
+            set_integer(ctx, r, "discarded", integer(ctx, r, "discarded", ex) + count, ex);
+            set_integer(ctx, r, "readyState", CLOSING, ex);
+            deref c.failed = true;
+        }
+    }
+}
+
+fun send_socket(ctx: ptr<u8>, r: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) {
+    var bytes: ptr<u8> = blob_byte_view(ctx, value, ex);
+    if (bytes == null && deref ex == null) {
+        bytes = source_bytes(ctx, value, ex);
+    }
+    if (deref ex != null) {
+        return;
+    }
+    var flags: u32 = WS_BINARY;
+    var count: i64 = 0;
+    var capacity: i64 = 0;
+    if (bytes == null) {
+        flags = WS_TEXT;
+        bytes = dom_text(ctx, value, ex);
+        if (deref ex != null) {
+            return;
+        }
+        protect(ctx, bytes);
+        var handle: ptr<u8> = stringify(ctx, bytes, ex);
+        if (handle == null || deref ex != null) {
+            unprotect(ctx, bytes);
+            return;
+        }
+        capacity = string_length(handle) * 3 + 1;
+        release(handle);
+    } else {
+        protect(ctx, bytes);
+        count = byte_view_length(ctx, bytes, ex);
+        capacity = count + 1;
+    }
+    if (capacity > WEBSOCKET_MESSAGE_LIMIT + 1) {
+        capacity = WEBSOCKET_MESSAGE_LIMIT + 1;
+    }
+    if (deref ex == null) {
+        var raw: ptr<u8> = mem_alloc(capacity);
+        if (raw == null) {
+            fail(ctx, ex, 2, "cannot allocate WebSocket send buffer");
+        } else {
+            if (flags == WS_TEXT) {
+                count = encode_utf8(ctx, bytes, raw, capacity, false, ex);
+            } else {
+                count = copy_byte_view(ctx, bytes, raw, capacity - 1, ex);
+            }
+            if (deref ex == null && count >= 0) {
+                send_payload(ctx, r, raw, count, flags, ex);
+            }
+            mem_free(raw, capacity);
+        }
+    }
+    unprotect(ctx, bytes);
+}
+
+fun close_socket(ctx: ptr<u8>, r: ptr<u8>, count: i64, args: ptr<ptr<u8>>, ex: ptr<ptr<u8>>) {
+    var code: i64 = 0;
+    var has_code: bool = count > 0 && kind(ctx, args[0]) != 0;
+    if (has_code) {
+        code = close_code(ctx, args[0], ex);
+    }
+    var payload: array<u8, 126>;
+    var size: i64 = 0;
+    if (count > 1 && kind(ctx, args[1]) != 0 && deref ex == null) {
+        var reason: ptr<u8> = dom_text(ctx, args[1], ex);
+        var conversion: ptr<u8> = null;
+        if (deref ex == null) {
+            protect(ctx, reason);
+            size = encode_utf8(ctx, reason, &payload[2], CLOSE_PAYLOAD_BYTES - 1, false, &conversion);
+            unprotect(ctx, reason);
+        }
+    }
+    if (deref ex != null) {
+        return;
+    }
+    if (has_code && code != 1000 && (code < 3000 || code > 4999)) {
+        dom_error(ctx, "InvalidAccessError", "WebSocket close code must be 1000 or 3000 through 4999", ex);
+        return;
+    }
+    if (size < 0) {
+        dom_error(ctx, "SyntaxError", "WebSocket close reason exceeds 123 UTF-8 bytes", ex);
+        return;
+    }
+    var ready: i64 = integer(ctx, r, "readyState", ex);
+    if (ready >= CLOSING) {
+        return;
+    }
+    set_integer(ctx, r, "readyState", CLOSING, ex);
+    if (code != 0 || size != 0) {
+        if (code == 0) {
+            code = 1000;
+        }
+        payload[0] = (code >> 8) as u8;
+        payload[1] = code as u8;
+        size += 2;
+    }
+    var peer: ptr<WebSocketPeer> = active_peer(ctx, r, ex);
+    if (peer != null) {
+        var reason_length: i64 = 0;
+        if (size >= 2) {
+            reason_length = size - 2;
+        }
+        close_peer(peer, code as i32, &payload[2], reason_length);
+        return;
+    }
+    var c: ptr<WebSocketConnection> = active_connection(ctx, r, ex);
+    if (c == null) {
+        return;
+    }
+    if (ready == CONNECTING) {
+        var s: ptr<State> = state(ctx);
+        detach_connection(c, deref s.multi);
+        deref c.failed = true;
+        return;
+    }
+    request_close(c, &payload[0], size, false);
+}
+
+fun handler(ctx: ptr<u8>, s: ptr<State>, r: ptr<u8>, owner: ptr<u8>, mode: i64, count: i64,
+    args: ptr<ptr<u8>>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var types: array<str, 4> = ["open", "message", "error", "close"];
+    var index: i64 = 0;
+    if (mode >= HANDLER_CALL) {
+        index = mode - HANDLER_CALL;
+        var fn: ptr<u8> = get(ctx, r, types[index], ex);
+        if (callable(ctx, fn)) {
+            return apply(ctx, fn, owner, count, args, ex);
+        }
+        return undefined(ctx);
+    }
+    if (mode < HANDLER_SET) {
+        index = mode - HANDLER_GET;
+        var fn: ptr<u8> = get(ctx, r, types[index], ex);
+        if (callable(ctx, fn)) {
+            return fn;
+        }
+        return js_null(ctx);
+    }
+    index = mode - HANDLER_SET;
+    var next: ptr<u8> = js_null(ctx);
+    if (count > 0 && callable(ctx, args[0])) {
+        next = args[0];
+    }
+    var active: bool = callable(ctx, get(ctx, r, types[index], ex));
+    var replacing: bool = callable(ctx, next);
+    if ((active && !replacing) || (!active && replacing)) {
+        var listener: array<ptr<u8>, 2> = [text(ctx, types[index]), (deref s.methods)[HANDLER_CALL + index]];
+        event_listener(ctx, owner, 2, &listener[0], !replacing, ex);
+    }
+    put(ctx, r, types[index], next, ex);
+    return undefined(ctx);
+}
+
+export(c) fun jsrt_websocket_method(ctx: ptr<u8>, fn: ptr<u8>, owner: ptr<u8>, count: i64,
+    args: ptr<ptr<u8>>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var r: ptr<u8> = record(ctx, owner, ex);
+    if (deref ex != null) {
+        return undefined(ctx);
+    }
+    var s: ptr<State> = state(ctx);
+    var mode: i64 = 0;
+    while (mode < METHOD_COUNT && !equal(ctx, fn, (deref s.methods)[mode])) {
+        mode += 1;
+    }
+    if (mode == SEND) {
+        if (count == 0) {
+            fail(ctx, ex, 1, "WebSocket.send requires data");
+        } else {
+            send_socket(ctx, r, args[0], ex);
+        }
+    } else if (mode == CLOSE) {
+        close_socket(ctx, r, count, args, ex);
+    } else if (mode == URL) {
+        return get(ctx, r, "url", ex);
+    } else if (mode == READY_STATE) {
+        return get(ctx, r, "readyState", ex);
+    } else if (mode == BUFFERED_AMOUNT) {
+        var c: ptr<WebSocketConnection> = active_connection(ctx, r, ex);
+        var buffered: i64 = integer(ctx, r, "discarded", ex);
+        if (c != null) {
+            buffered += deref c.buffered;
+        }
+        var peer: ptr<WebSocketPeer> = active_peer(ctx, r, ex);
+        if (peer != null) {
+            buffered += peer_buffered(peer);
+        }
+        return number(ctx, buffered as f64);
+    } else if (mode == EXTENSIONS) {
+        return text(ctx, "");
+    } else if (mode == PROTOCOL) {
+        return get(ctx, r, "protocol", ex);
+    } else if (mode == BINARY_TYPE) {
+        return get(ctx, r, "binaryType", ex);
+    } else if (mode == SET_BINARY_TYPE && count > 0) {
+        var value: ptr<u8> = dom_text(ctx, args[0], ex);
+        if (deref ex != null) {
+            return undefined(ctx);
+        }
+        protect(ctx, value);
+        if (equal(ctx, value, text(ctx, "blob")) || equal(ctx, value, text(ctx, "arraybuffer"))) {
+            put(ctx, r, "binaryType", value, ex);
+        }
+        unprotect(ctx, value);
+    } else if (mode >= HANDLER_GET && mode < METHOD_COUNT) {
+        return handler(ctx, s, r, owner, mode, count, args, ex);
+    }
+    return undefined(ctx);
+}
+
+fun emit(ctx: ptr<u8>, owner: ptr<u8>, event: ptr<u8>, ex: ptr<ptr<u8>>) {
+    protect(ctx, event);
+    dispatch_event(ctx, owner, event, ex);
+    unprotect(ctx, event);
+}
+
+fun simple_event(ctx: ptr<u8>, owner: ptr<u8>, name: str, ex: ptr<ptr<u8>>) {
+    emit(ctx, owner, make_host_event(ctx, text(ctx, name), undefined(ctx), null, true, ex), ex);
+}
+
+fun emit_socket_message(ctx: ptr<u8>, s: ptr<State>, owner: ptr<u8>, r: ptr<u8>, message: ptr<u8>,
+    count: i64, is_text: bool, invoke: ptr<u8>, listener_error: ptr<u8>, ex: ptr<ptr<u8>>) -> bool {
+    var data: ptr<u8> = null;
+    if (is_text) {
+        var invalid: ptr<u8> = null;
+        data = decode_utf8_strict(ctx, message, count, &invalid);
+        if (invalid != null) {
+            return false;
+        }
+    } else {
+        var bytes: ptr<u8> = buffer_from_bytes(ctx, message, count, ex);
+        protect(ctx, bytes);
+        if (equal(ctx, get(ctx, r, "binaryType", ex), text(ctx, "arraybuffer"))) {
+            data = backing(ctx, bytes, ex);
+        } else {
+            data = blob_from_byte_view(ctx, bytes, ex);
+        }
+        unprotect(ctx, bytes);
+    }
+    protect(ctx, data);
+    if (deref ex == null && integer(ctx, r, "readyState", ex) == OPEN) {
+        var event: ptr<u8> = make_host_event(ctx, text(ctx, "message"), undefined(ctx),
+            (deref s.parents)[MESSAGE_CLASS], true, ex);
+        protect(ctx, event);
+        readonly(ctx, event, "data", data, ex);
+        readonly(ctx, event, "origin", get(ctx, r, "origin", ex), ex);
+        readonly(ctx, event, "lastEventId", text(ctx, ""), ex);
+        readonly(ctx, event, "source", js_null(ctx), ex);
+        readonly(ctx, event, "ports", list_empty(ctx, ex), ex);
+        if (listener_error == null) {
+            emit(ctx, owner, event, ex);
+        } else if (deref ex == null) {
+            dispatch_observed_event(ctx, owner, event, invoke, listener_error, ex);
+        }
+        unprotect(ctx, event);
+    }
+    unprotect(ctx, data);
+    return true;
+}
+
+pub fun emit_server_message(ctx: ptr<u8>, peer: ptr<WebSocketPeer>, ex: ptr<ptr<u8>>) {
+    var owner: ptr<u8> = deref peer.owner;
+    var r: ptr<u8> = record(ctx, owner, ex);
+    if (deref ex == null && integer(ctx, r, "readyState", ex) == OPEN) {
+        var bytes: ptr<u8> = deref peer.message;
+        if (bytes == null) {
+            bytes = &(deref peer.close_reason)[0];
+        }
+        if (!emit_socket_message(ctx, state(ctx), owner, r, bytes, deref peer.message_length,
+            deref peer.opcode == WS_PEER_TEXT, deref peer.message_invoke, deref peer.message_error, ex)) {
+            deref peer.fault = 1007;
+        }
+    }
+    deref peer.message_length = 0;
+}
+
+fun fail_with_close(ctx: ptr<u8>, c: ptr<WebSocketConnection>, r: ptr<u8>, code: i64, ex: ptr<ptr<u8>>) {
+    var payload: array<u8, 2> = [(code >> 8) as u8, code as u8];
+    set_integer(ctx, r, "readyState", CLOSING, ex);
+    request_close(c, &payload[0], 2, true);
+    deref c.peer_closed = true;
+    deref c.failed = true;
+}
+
+fun peer_code(c: ptr<WebSocketConnection>) -> i64 {
+    if (deref c.received_close_length < 2) {
+        return 1005;
+    }
+    return ((deref c.received_close)[0] as i64) * 256 + (deref c.received_close)[1] as i64;
+}
+
+fun valid_peer_close(ctx: ptr<u8>, c: ptr<WebSocketConnection>) -> i64 {
+    var length: i64 = deref c.received_close_length;
+    if (length == 0) {
+        return 0;
+    }
+    var code: i64 = peer_code(c);
+    if (length == 1 || (code < 1000 || code >= 5000) ||
+        code == 1004 || code == 1005 || code == 1006 || code == 1015 || (code >= 1016 && code < 3000)) {
+        return 1002;
+    }
+    var invalid: ptr<u8> = null;
+    decode_utf8_strict(ctx, &(deref c.received_close)[2], length - 2, &invalid);
+    if (invalid != null) {
+        return 1007;
+    }
+    return 0;
+}
+
+fun finish(ctx: ptr<u8>, s: ptr<State>, c: ptr<WebSocketConnection>, r: ptr<u8>, clean: bool, ex: ptr<ptr<u8>>) {
+    var owner: ptr<u8> = deref c.owner;
+    protect(ctx, owner);
+    set_integer(ctx, r, "readyState", CLOSED, ex);
+    set_integer(ctx, r, "discarded", integer(ctx, r, "discarded", ex) + deref c.buffered, ex);
+    set_integer(ctx, r, "slot", -1, ex);
+    var code: i64 = 1006;
+    var reason: ptr<u8> = text(ctx, "");
+    if (clean) {
+        code = peer_code(c);
+        if (deref c.received_close_length > 2) {
+            reason = decode_utf8_strict(ctx, &(deref c.received_close)[2], deref c.received_close_length - 2, ex);
+        }
+    }
+    protect(ctx, reason);
+    // A close listener or its Promise jobs may immediately create a replacement.
+    free_slot(ctx, s, c);
+    emit_socket_close(ctx, s, owner, code, reason, clean, ex);
+    unprotect(ctx, reason);
+    unprotect(ctx, owner);
+}
+
+fun emit_socket_close(ctx: ptr<u8>, s: ptr<State>, owner: ptr<u8>, code: i64, reason: ptr<u8>, clean: bool,
+    ex: ptr<ptr<u8>>) {
+    if (!clean) {
+        simple_event(ctx, owner, "error", ex);
+    }
+    if (deref ex == null) {
+        var event: ptr<u8> = make_host_event(ctx, text(ctx, "close"), undefined(ctx),
+            (deref s.parents)[CLOSE_CLASS], true, ex);
+        protect(ctx, event);
+        readonly(ctx, event, "code", number(ctx, code as f64), ex);
+        readonly(ctx, event, "reason", reason, ex);
+        readonly(ctx, event, "wasClean", boolean(ctx, clean), ex);
+        emit(ctx, owner, event, ex);
+        unprotect(ctx, event);
+    }
+}
+
+pub fun finish_server_socket(ctx: ptr<u8>, peer: ptr<WebSocketPeer>, notify: bool, clean: bool, ex: ptr<ptr<u8>>) {
+    var s: ptr<State> = state(ctx);
+    if (deref peer.slot >= 0) {
+        (deref s.peers)[deref peer.slot] = null;
+        deref peer.slot = -1;
+    }
+    var owner: ptr<u8> = deref peer.owner;
+    if (owner == null) {
+        return;
+    }
+    if (notify) {
+        // A previous endpoint's listener can fail while this socket still owns a slot.
+        var previous: ptr<u8> = deref ex;
+        if (previous != null) {
+            protect(ctx, previous);
+        }
+        var state_error: ptr<u8> = null;
+        var r: ptr<u8> = record(ctx, owner, &state_error);
+        set_integer(ctx, r, "readyState", CLOSED, &state_error);
+        set_integer(ctx, r, "discarded", integer(ctx, r, "discarded", &state_error) + peer_buffered(peer), &state_error);
+        set_integer(ctx, r, "slot", -1, &state_error);
+        if (previous == null) {
+            deref ex = state_error;
+        } else {
+            unprotect(ctx, previous);
+        }
+    }
+    if (notify && deref ex == null) {
+        var code: i64 = 1006;
+        var reason: ptr<u8> = text(ctx, "");
+        if (clean) {
+            code = deref peer.close_code as i64;
+            if (code == 0) {
+                code = 1005;
+            }
+            if (deref peer.close_length > 0) {
+                reason = decode_utf8_strict(ctx, &(deref peer.close_reason)[0], deref peer.close_length, ex);
+            }
+        }
+        protect(ctx, reason);
+        emit_socket_close(ctx, s, owner, code, reason, clean, ex);
+        unprotect(ctx, reason);
+    }
+    unprotect(ctx, owner);
+}
+
+fun receive_close_reply(c: ptr<WebSocketConnection>) -> i32 {
+    var received: i32 = receive_connection(c);
+    if (deref c.close_deadline < 0 || time_now_monotonic_ns() < deref c.close_deadline) {
+        return received;
+    }
+    // Look past a bounded amount of already readable data for the Close reply.
+    for (var i: i64 = 1; i < WEBSOCKET_CLOSE_REPLY_STEPS && (received == IO_MESSAGE || received == IO_PROGRESS); i++) {
+        if (received == IO_MESSAGE) {
+            deref c.message_type = 0;
+            deref c.message_length = 0;
+        }
+        received = receive_connection(c);
+    }
+    return received;
+}
+
+fun dispatch_connection(ctx: ptr<u8>, s: ptr<State>, c: ptr<WebSocketConnection>, ex: ptr<ptr<u8>>) -> i32 {
+    var r: ptr<u8> = record(ctx, deref c.owner, ex);
+    if (deref ex != null) {
+        return -1;
+    }
+    if (deref c.failed && (!deref c.close_requested || deref c.close_sent)) {
+        finish(ctx, s, c, r, false, ex);
+        return 1;
+    }
+    if (!deref c.connected) {
+        return 0;
+    }
+    if (integer(ctx, r, "readyState", ex) == CONNECTING) {
+        set_integer(ctx, r, "readyState", OPEN, ex);
+        put(ctx, r, "protocol", text(ctx, &(deref c.selected)[0] as str), ex);
+        simple_event(ctx, deref c.owner, "open", ex);
+        return 1;
+    }
+    // Give writes a turn even when the peer continuously sends messages.
+    var sent: i32 = flush_connection(c);
+    if (sent < 0 || close_exchange_complete(c)) {
+        finish(ctx, s, c, r, sent >= 0 && !deref c.failed, ex);
+        return 1;
+    }
+    var received: i32 = receive_close_reply(c);
+    var deadline: i64 = earliest(deref c.write_deadline, deref c.close_deadline);
+    // Ready I/O can have waited behind a JavaScript callback in this context.
+    if (received != IO_CLOSE && deadline >= 0 && time_now_monotonic_ns() >= deadline) {
+        finish(ctx, s, c, r, false, ex);
+        return 1;
+    }
+    if (received == IO_MESSAGE) {
+        if (!emit_socket_message(ctx, s, deref c.owner, r, deref c.message, deref c.message_length,
+            deref c.message_type == WS_TEXT, null, null, ex)) {
+            fail_with_close(ctx, c, r, 1007, ex);
+        }
+        deref c.message_type = 0;
+        deref c.message_length = 0;
+        return 1;
+    }
+    if (received == IO_TOO_LARGE || received == IO_PROTOCOL_ERROR) {
+        var code: i64 = 1002;
+        if (received == IO_TOO_LARGE) {
+            code = 1009;
+        }
+        fail_with_close(ctx, c, r, code, ex);
+        return 1;
+    }
+    if (received < 0) {
+        finish(ctx, s, c, r, false, ex);
+        return 1;
+    }
+    if (received == IO_CLOSE) {
+        var invalid: i64 = valid_peer_close(ctx, c);
+        if (invalid != 0) {
+            fail_with_close(ctx, c, r, invalid, ex);
+        } else {
+            set_integer(ctx, r, "readyState", CLOSING, ex);
+            request_close(c, &(deref c.received_close)[0], deref c.received_close_length, true);
+            if (close_exchange_complete(c)) {
+                finish(ctx, s, c, r, !deref c.failed, ex);
+                return 1;
+            }
+        }
+    }
+    if (received == IO_PROGRESS || received == IO_CLOSE || sent > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fun poll_websockets(ctx: ptr<u8>, ex: ptr<ptr<u8>>) -> i32 {
+    var s: ptr<State> = state(ctx);
+    if (s == null || deref s.active == 0) {
+        return 0;
+    }
+    var running: i32 = 0;
+    if (deref s.multi != null && multi_perform(deref s.multi, &running) != 0) {
+        fail(ctx, ex, 0, "cannot poll WebSocket connections");
+        return -1;
+    }
+    var result: i32 = 0;
+    var easy: ptr<u8> = null;
+    if (deref s.multi != null) {
+        easy = multi_message(deref s.multi, &result);
+    }
+    while (easy != null) {
+        for (var i: i64 = 0; i < WEBSOCKET_LIMIT; i++) {
+            var c: ptr<WebSocketConnection> = deref s.connections + i;
+            if (deref c.easy == easy && !deref c.failed) {
+                deref c.failed = result != 0 || !finish_handshake(c);
+                break;
+            }
+        }
+        easy = multi_message(deref s.multi, &result);
+    }
+    var progress: i32 = 0;
+    for (var i: i64 = 0; i < WEBSOCKET_LIMIT && deref ex == null; i++) {
+        var c: ptr<WebSocketConnection> = deref s.connections + i;
+        if (deref c.owner != null) {
+            progress += dispatch_connection(ctx, s, c, ex);
+        }
+    }
+    if (deref ex != null) {
+        return -1;
+    }
+    return progress;
+}
+
+pub fun websockets_pending(ctx: ptr<u8>) -> bool {
+    var s: ptr<State> = state(ctx);
+    return s != null && deref s.active > 0;
+}
+
+pub fun websocket_deadline(ctx: ptr<u8>) -> i64 {
+    var s: ptr<State> = state(ctx);
+    var deadline: i64 = -1;
+    if (s != null && deref s.active > 0) {
+        for (var i: i64 = 0; i < WEBSOCKET_LIMIT; i++) {
+            var c: ptr<WebSocketConnection> = deref s.connections + i;
+            if (deref c.owner != null) {
+                deadline = earliest(deadline, earliest(deref c.write_deadline, deref c.close_deadline));
+            }
+        }
+    }
+    return deadline;
+}
+
+pub fun wait_websockets(ctx: ptr<u8>, timeout: i32) -> bool {
+    if (async_pending(ctx) > 0 && file_completions_ready(ctx)) {
+        return true;
+    }
+    var s: ptr<State> = state(ctx);
+    var fds: array<PollFd, 18>;
+    var count: i64 = 0;
+    for (var i: i64 = 0; i < WEBSOCKET_LIMIT; i++) {
+        var c: ptr<WebSocketConnection> = deref s.connections + i;
+        if (deref c.connected && deref c.fd >= 0) {
+            // curl_waitfd uses its own read/write mask, independent of POSIX poll.
+            var mask: i16 = 0;
+            if (wants_read(c)) {
+                mask = 1;
+            }
+            if (wants_write(c)) {
+                mask = mask | 4;
+            }
+            fds[count] = PollFd { fd: deref c.fd, events: mask, revents: 0 };
+            count += 1;
+        }
+    }
+    var uv_fd: i32 = network_fd();
+    if (uv_fd >= 0) {
+        fds[count] = PollFd { fd: uv_fd, events: 1, revents: 0 };
+        count += 1;
+    }
+    if (async_pending(ctx) > 0) {
+        fds[count] = PollFd { fd: file_completion_fd(ctx) as i32, events: 1, revents: 0 };
+        count += 1;
+    }
+    var millis: i32 = timeout;
+    if (millis < 0) {
+        millis = 1000;
+    }
+    if (network_active()) {
+        var uv_timeout: i32 = network_timeout();
+        if (uv_timeout >= 0 && uv_timeout < millis) {
+            millis = uv_timeout;
+        }
+    }
+    return multi_poll(deref s.multi, &fds[0], count as u32, millis) == 0;
+}
+
+pub fun install_websocket(ctx: ptr<u8>, ex: ptr<ptr<u8>>) -> bool {
+    if (!allocate_context_slot(ctx, WEBSOCKET_SLOT, size_of<State>() as i64)) {
+        return false;
+    }
+    var s: ptr<State> = state(ctx);
+    deref s.connections = mem_alloc_zeroed(WEBSOCKET_LIMIT * (size_of<WebSocketConnection>() as i64))
+        as ptr<WebSocketConnection>;
+    deref s.peers = mem_alloc_zeroed(WEBSOCKET_SERVER_LIMIT * (size_of<ptr<u8>>() as i64))
+        as ptr<ptr<WebSocketPeer>>;
+    if (deref s.connections == null || deref s.peers == null) {
+        return false;
+    }
+    deref s.dom_exception = capture(ctx, global(ctx), "DOMException", ex);
+    deref s.states = weak_map(ctx, ex);
+    protect(ctx, deref s.states);
+    var names: array<str, 21> = ["send", "close", "url", "readyState", "bufferedAmount", "extensions", "protocol",
+        "binaryType", "set binaryType", "onopen", "onmessage", "onerror", "onclose",
+        "set onopen", "set onmessage", "set onerror", "set onclose", "handle open", "handle message", "handle error",
+        "handle close"];
+    for (var i: i64 = 0; i < METHOD_COUNT && deref ex == null; i++) {
+        var name: ptr<u8> = utf8(names[i]);
+        (deref s.methods)[i] = function(ctx, name, callback(0));
+        release(name);
+        protect(ctx, (deref s.methods)[i]);
+    }
+    var classes: array<str, 3> = ["WebSocket", "MessageEvent", "CloseEvent"];
+    var root: ptr<u8> = global(ctx);
+    var event_parent: ptr<u8> = get(ctx, get(ctx, root, "Event", ex), "prototype", ex);
+    var tag: ptr<u8> = get(ctx, get(ctx, root, "Symbol", ex), "toStringTag", ex);
+    for (var i: i64 = 0; i < 3 && deref ex == null; i++) {
+        var ctor: ptr<u8> = public_constructor(ctx, callback(1), classes[i], ex);
+        (deref s.ctors)[i] = ctor;
+        protect(ctx, ctor);
+        var parent: ptr<u8> = get(ctx, ctor, "prototype", ex);
+        (deref s.parents)[i] = parent;
+        protect(ctx, parent);
+        if (i == WS_CLASS) {
+            prototype(ctx, parent, event_target_parent(ctx));
+        } else {
+            prototype(ctx, parent, event_parent);
+        }
+        define(ctx, parent, "constructor", ctor, ex, false);
+        define_key(ctx, parent, tag, text(ctx, classes[i]), ex, false);
+        define(ctx, root, classes[i], ctor, ex, false);
+    }
+    var parent: ptr<u8> = (deref s.parents)[WS_CLASS];
+    for (var i: i64 = SEND; i <= CLOSE && deref ex == null; i++) {
+        define(ctx, parent, names[i], (deref s.methods)[i], ex, false);
+    }
+    for (var i: i64 = URL; i <= PROTOCOL && deref ex == null; i++) {
+        getter(ctx, parent, names[i], (deref s.methods)[i], ex);
+    }
+    accessor(ctx, parent, "binaryType", (deref s.methods)[BINARY_TYPE], (deref s.methods)[SET_BINARY_TYPE], ex);
+    for (var i: i64 = 0; i < 4 && deref ex == null; i++) {
+        accessor(ctx, parent, names[HANDLER_GET + i], (deref s.methods)[HANDLER_GET + i],
+            (deref s.methods)[HANDLER_SET + i], ex);
+    }
+    var constants: array<str, 4> = ["CONNECTING", "OPEN", "CLOSING", "CLOSED"];
+    for (var i: i64 = 0; i < 4 && deref ex == null; i++) {
+        readonly(ctx, (deref s.ctors)[WS_CLASS], constants[i], number(ctx, i as f64), ex);
+        readonly(ctx, parent, constants[i], number(ctx, i as f64), ex);
+    }
+    return deref ex == null;
+}
+
+pub fun shutdown_websocket(ctx: ptr<u8>) {
+    var s: ptr<State> = state(ctx);
+    if (s == null) {
+        return;
+    }
+    if (deref s.connections != null) {
+        for (var i: i64 = 0; i < WEBSOCKET_LIMIT; i++) {
+            var c: ptr<WebSocketConnection> = deref s.connections + i;
+            if (deref c.reserved) {
+                free_slot(ctx, s, c);
+            }
+        }
+        mem_free(deref s.connections as ptr<u8>, WEBSOCKET_LIMIT * (size_of<WebSocketConnection>() as i64));
+    }
+    if (deref s.multi != null) {
+        multi_cleanup(deref s.multi);
+    }
+    if (deref s.peers != null) {
+        mem_free(deref s.peers as ptr<u8>, WEBSOCKET_SERVER_LIMIT * (size_of<ptr<u8>>() as i64));
+    }
+    unprotect(ctx, deref s.states);
+    unprotect(ctx, deref s.dom_exception);
+    for (var i: i64 = 0; i < 3; i++) {
+        unprotect(ctx, (deref s.ctors)[i]);
+        unprotect(ctx, (deref s.parents)[i]);
+    }
+    for (var i: i64 = 0; i < METHOD_COUNT; i++) {
+        unprotect(ctx, (deref s.methods)[i]);
+    }
+    release_context_slot(ctx, WEBSOCKET_SLOT, size_of<State>() as i64);
+}

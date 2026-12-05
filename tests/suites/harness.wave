@@ -1,5 +1,5 @@
 // Shared assertions, output capture, result counts and owned file fixtures.
-import("jsrt::tools::support")::{join, concat, spawn, wait};
+import("fig_project::tools::support")::{join, concat, spawn, wait};
 import("std::fs::file")::{create, fs_read_all, remove};
 import("std::io::fd")::{io_close, io_write_all};
 import("std::mem::ops")::{mem_eq};

@@ -148,7 +148,7 @@ pub fun probe_payload(root: str, scratch: str) -> bool {
     if (!verify_payload(root, scratch)) {
         return false;
     }
-    var command: array<str, 2> = [join(root, "bin/jsrt") as str, join(root, "checks/probe.js") as str];
+    var command: array<str, 2> = [join(root, "bin/fig") as str, join(root, "checks/probe.js") as str];
     var log: str = join(scratch, "probe-output") as str;
     var fd: i64 = open(log, 524865, 384);
     if (fd < 0) {
@@ -204,7 +204,7 @@ fun managed_prefix(prefix: str) -> i64 {
     }
     var ok: bool = fstat(fd, &info) == 0 && info.uid == user_id() && (info.mode & 511) == 448 &&
         lock_prefix(fd as i32, 6) == 0;
-    var marker: i64 = open(join(prefix, ".jsrt-installation") as str, REGULAR_FLAGS, 0);
+    var marker: i64 = open(join(prefix, ".fig-installation") as str, REGULAR_FLAGS, 0);
     if (marker < 0) {
         ok = false;
     } else {
@@ -228,7 +228,7 @@ fun managed_prefix(prefix: str) -> i64 {
             }
             var entry: str = &name[0] as str;
             if (!mem_eq_cstr(entry, ".") && !mem_eq_cstr(entry, "..") &&
-                !mem_eq_cstr(entry, ".jsrt-installation") && !mem_eq_cstr(entry, "bin") &&
+                !mem_eq_cstr(entry, ".fig-installation") && !mem_eq_cstr(entry, "bin") &&
                 !mem_eq_cstr(entry, "releases") && !mem_eq_cstr(entry, "current") && !mem_eq_cstr(entry, "previous")) {
                 ok = mem_eq_cstr(entry, ".pending-copy") || mem_eq_cstr(entry, ".pending-switch");
             }
@@ -247,7 +247,7 @@ fun managed_prefix(prefix: str) -> i64 {
             io_close(child);
         }
     }
-    var links: array<str, 2> = ["jsrt", "jsrt-deploy"];
+    var links: array<str, 2> = ["fig", "fig-deploy"];
     d = directory_open(join(prefix, "bin") as str);
     var link_count: i64 = 0;
     if (d == null) {
@@ -295,7 +295,7 @@ fun initialize_prefix(prefix: str) -> bool {
     if (deref errno_location() != 2 || mkdir(prefix, 448) < 0) {
         return false;
     }
-    var marker: i64 = open(join(prefix, ".jsrt-installation") as str, CREATE_FLAGS, 384);
+    var marker: i64 = open(join(prefix, ".fig-installation") as str, CREATE_FLAGS, 384);
     var ok: bool = marker >= 0;
     if (marker >= 0) {
         ok = io_write_all(marker, MARKER as ptr<u8>, mem_len_cstr(MARKER)) == mem_len_cstr(MARKER) && fsync(marker) == 0;
@@ -303,8 +303,8 @@ fun initialize_prefix(prefix: str) -> bool {
     }
     ok = mkdir(join(prefix, "bin") as str, 493) == 0 && ok;
     ok = mkdir(join(prefix, "releases") as str, 448) == 0 && ok;
-    ok = symbolic_link("../current/bin/jsrt", join(prefix, "bin/jsrt") as str) == 0 && ok;
-    ok = symbolic_link("../current/bin/jsrt-deploy", join(prefix, "bin/jsrt-deploy") as str) == 0 && ok;
+    ok = symbolic_link("../current/bin/fig", join(prefix, "bin/fig") as str) == 0 && ok;
+    ok = symbolic_link("../current/bin/fig-deploy", join(prefix, "bin/fig-deploy") as str) == 0 && ok;
     ok = sync_directory(prefix) && ok;
     if (!ok) {
         clean_private_directory(prefix);
@@ -416,7 +416,7 @@ pub fun install_bundle(bundle: str, prefix: str, scratch: str) -> bool {
     }
     io_close(lock);
     if (ok) {
-        println("Installed {} at {}/bin/jsrt", hash as str, prefix);
+        println("Installed {} at {}/bin/fig", hash as str, prefix);
     } else {
         println("Installation did not finish; inspect current and previous before retrying");
     }
@@ -442,7 +442,7 @@ pub fun rollback_bundle(prefix: str, scratch: str) -> bool {
     }
     io_close(lock);
     if (ok) {
-        println("Rolled back {}/bin/jsrt", prefix);
+        println("Rolled back {}/bin/fig", prefix);
     }
     return ok;
 }
@@ -491,7 +491,7 @@ pub fun uninstall_bundle(prefix: str, scratch: str) -> bool {
 // source checkout, compiler or host library bind mounts.
 pub fun check_bundle(bundle: str, scratch: str) -> bool {
     var kernel: array<str, 2> = ["/usr/bin/uname", "-a"];
-    var info: array<str, 2> = [join(bundle, "bin/jsrt") as str, "--info"];
+    var info: array<str, 2> = [join(bundle, "bin/fig") as str, "--info"];
     if (run(&kernel[0], 2) != 0 || !probe_payload(bundle, scratch) || run(&info[0], 2) != 0) {
         return false;
     }
@@ -499,7 +499,7 @@ pub fun check_bundle(bundle: str, scratch: str) -> bool {
     if (!install_bundle(bundle, prefix, scratch) || !install_bundle(bundle, prefix, scratch)) {
         return false;
     }
-    var installed: array<str, 2> = [join(prefix, "bin/jsrt") as str, join(prefix, "current/checks/probe.js") as str];
+    var installed: array<str, 2> = [join(prefix, "bin/fig") as str, join(prefix, "current/checks/probe.js") as str];
     var ok: bool = run(&installed[0], 2) == 0;
     ok = uninstall_bundle(prefix, scratch) && ok;
     println("Native Linux installation, execution and removal: {}", ok);
@@ -531,10 +531,10 @@ pub fun deploy_main() -> i32 {
         }
     }
     if (argc() < 2) {
-        println("jsrt-deploy verify --bundle <directory>");
-        println("jsrt-deploy check --bundle <directory>");
-        println("jsrt-deploy install --bundle <directory> --prefix <private-directory>");
-        println("jsrt-deploy rollback|recover|uninstall --prefix <private-directory>");
+        println("fig-deploy verify --bundle <directory>");
+        println("fig-deploy check --bundle <directory>");
+        println("fig-deploy install --bundle <directory> --prefix <private-directory>");
+        println("fig-deploy rollback|recover|uninstall --prefix <private-directory>");
         return 2;
     }
     var bundle: ptr<u8> = null;
@@ -562,7 +562,7 @@ pub fun deploy_main() -> i32 {
         ((install || rollback || uninstall || recover) && (prefix == null || !valid_path(prefix as str)))) {
         return 2;
     }
-    var scratch: ptr<u8> = private_directory("/tmp", "jsrt-deploy-");
+    var scratch: ptr<u8> = private_directory("/tmp", "fig-deploy-");
     if (scratch == null) {
         return 1;
     }

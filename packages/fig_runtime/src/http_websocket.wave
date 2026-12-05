@@ -1,0 +1,474 @@
+// HTTP upgrade validation and route configuration on the Wave host.
+import("std::mem::alloc")::{mem_alloc, mem_alloc_zeroed, mem_free};
+import("std::mem::layout")::{size_of};
+import("std::mem::ops")::{mem_copy, mem_eq};
+import("std::mem::cstr")::{mem_eq_cstr, mem_len_cstr};
+import("./config")::{HTTP_URL_LIMIT, WEBSOCKET_ROUTE_LIMIT, WEBSOCKET_ORIGIN_LIMIT, WEBSOCKET_ORIGIN_BYTES,
+    WEBSOCKET_PROTOCOL_LIMIT, WEBSOCKET_PROTOCOL_BYTES, WEBSOCKET_PROTOCOL_HEADER_BYTES};
+import("./collections")::{at, length};
+import("./system")::{encode_host_text, system_type_fail};
+import("./values")::{get};
+import("./url_core")::{valid_http_authority};
+import("./web_support")::{iterable_list};
+import("./websocket")::{protocol_token, read_offers};
+import("./websocket_transport")::{token_present};
+import("./http_protocol")::{HttpRequest, HttpHeader};
+import("./http_state")::{WebSocketRoute};
+import("./http_response_bytes")::{HttpOutput};
+
+extern(c, "wr_type") fun kind(ctx: ptr<u8>, value: ptr<u8>) -> i32;
+extern(c, "wr_callable") fun callable(ctx: ptr<u8>, value: ptr<u8>) -> bool;
+extern(c, "wr_protect") fun protect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_unprotect") fun unprotect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "EVP_EncodeBlock") fun base64(bytes: ptr<u8>, source: ptr<u8>, length: i32) -> i32;
+extern(c, "EVP_DecodeBlock") fun unbase64(bytes: ptr<u8>, source: ptr<u8>, length: i32) -> i32;
+extern(c, "EVP_sha1") fun sha1() -> ptr<u8>;
+extern(c, "EVP_Digest") fun digest(source: ptr<u8>, length: i64, bytes: ptr<u8>, written: ptr<u32>,
+    algorithm: ptr<u8>, engine: ptr<u8>) -> i32;
+
+const KEY_BYTES: i64 = 24;
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub struct WebSocketHandshake {
+    accept: array<u8, 29>;
+    protocol: array<u8, 256>;
+    url: array<u8, 16392>;
+    origin: array<u8, 1025>;
+}
+
+fun destroy_route(ctx: ptr<u8>, route: ptr<WebSocketRoute>) {
+    if (deref route.path != null) {
+        mem_free(deref route.path, HTTP_URL_LIMIT + 1);
+    }
+    if (deref route.origins != null) {
+        mem_free(deref route.origins, (WEBSOCKET_ORIGIN_BYTES + 1) * WEBSOCKET_ORIGIN_LIMIT);
+    }
+    if (deref route.handler != null) {
+        unprotect(ctx, deref route.handler);
+    }
+    if (deref route.authorize != null) {
+        unprotect(ctx, deref route.authorize);
+    }
+    mem_free(route as ptr<u8>, size_of<WebSocketRoute>() as i64);
+}
+
+pub fun destroy_websocket_routes(ctx: ptr<u8>, route: ptr<WebSocketRoute>) {
+    while (route != null) {
+        var next: ptr<WebSocketRoute> = deref route.next;
+        destroy_route(ctx, route);
+        route = next;
+    }
+}
+
+fun unlink_route(head: ptr<ptr<WebSocketRoute>>, route: ptr<WebSocketRoute>) {
+    while (deref head != route) {
+        var current: ptr<WebSocketRoute> = deref head;
+        head = &deref current.next;
+    }
+    deref head = deref route.next;
+}
+
+fun visible_ascii(bytes: ptr<u8>, count: i64) -> bool {
+    for (var i: i64 = 0; i < count; i++) {
+        if (bytes[i] <= 32 || bytes[i] >= 127) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun valid_host(bytes: ptr<u8>, count: i64) -> bool {
+    for (var i: i64 = 0; i < count; i++) {
+        var octet: u8 = bytes[i];
+        if (octet == 35 || octet == 47 || octet == 63 || octet == 64 || octet == 92) {
+            return false;
+        }
+    }
+    return valid_http_authority(bytes, count);
+}
+
+fun valid_origin(bytes: ptr<u8>, count: i64) -> bool {
+    if (!visible_ascii(bytes, count)) {
+        return false;
+    }
+    if (count == 4 && mem_eq(bytes, "null" as ptr<u8>, 4)) {
+        return true;
+    }
+    var scheme_end: i64 = 0;
+    while (scheme_end < count && bytes[scheme_end] != 58) {
+        var octet: u8 = bytes[scheme_end];
+        var letter: bool = octet >= 97 && octet <= 122;
+        var rest: bool = (octet >= 48 && octet <= 57) || octet == 43 || octet == 45 || octet == 46;
+        if (!letter && (scheme_end == 0 || !rest)) {
+            return false;
+        }
+        scheme_end += 1;
+    }
+    var start: i64 = scheme_end + 3;
+    if (scheme_end == 0 || start >= count || bytes[scheme_end + 1] != 47 || bytes[scheme_end + 2] != 47) {
+        return false;
+    }
+    return valid_host(bytes + start, count - start);
+}
+
+fun load_origins(ctx: ptr<u8>, route: ptr<WebSocketRoute>, value: ptr<u8>, ex: ptr<ptr<u8>>) {
+    if (kind(ctx, value) != 5) {
+        system_type_fail(ctx, ex, "WebSocket origins must be an iterable of strings");
+        return;
+    }
+    var items: ptr<u8> = iterable_list(ctx, value, WEBSOCKET_ORIGIN_LIMIT, ex);
+    if (deref ex != null) {
+        return;
+    }
+    protect(ctx, items);
+    deref route.origins = mem_alloc((WEBSOCKET_ORIGIN_BYTES + 1) * WEBSOCKET_ORIGIN_LIMIT);
+    if (deref route.origins == null) {
+        system_type_fail(ctx, ex, "cannot allocate WebSocket origins");
+        unprotect(ctx, items);
+        return;
+    }
+    var count: i64 = length(ctx, items, ex);
+    for (var i: i64 = 0; i < count && deref ex == null; i++) {
+        var item: ptr<u8> = at(ctx, items, i, ex);
+        if (deref ex == null && kind(ctx, item) != 4) {
+            system_type_fail(ctx, ex, "WebSocket origins must be strings");
+        }
+        if (deref ex == null) {
+            var bytes: ptr<u8> = deref route.origins + i * (WEBSOCKET_ORIGIN_BYTES + 1);
+            var size: i64 = encode_host_text(ctx, item, bytes, WEBSOCKET_ORIGIN_BYTES + 1, ex);
+            if (deref ex == null && (size <= 0 || !valid_origin(bytes, size))) {
+                system_type_fail(ctx, ex, "invalid WebSocket origin");
+            }
+        }
+    }
+    deref route.origin_count = count;
+    unprotect(ctx, items);
+}
+
+fun route_options(ctx: ptr<u8>, route: ptr<WebSocketRoute>, options: ptr<u8>, ex: ptr<ptr<u8>>) {
+    if (kind(ctx, options) != 5) {
+        system_type_fail(ctx, ex, "WebSocket route options must be an object");
+        return;
+    }
+    var value: ptr<u8> = get(ctx, options, "authorize", ex);
+    if (deref ex != null) {
+        return;
+    }
+    if (kind(ctx, value) != 0) {
+        if (!callable(ctx, value)) {
+            system_type_fail(ctx, ex, "WebSocket authorize must be a function");
+            return;
+        }
+        protect(ctx, value);
+        deref route.authorize = value;
+    }
+    value = get(ctx, options, "origins", ex);
+    if (deref ex == null && kind(ctx, value) != 0) {
+        load_origins(ctx, route, value, ex);
+    }
+    if (deref ex == null) {
+        value = get(ctx, options, "protocols", ex);
+        if (deref ex == null) {
+            read_offers(ctx, value, &(deref route.protocols)[0], true, ex);
+        }
+    }
+}
+
+pub fun register_websocket_route(ctx: ptr<u8>, head: ptr<ptr<WebSocketRoute>>, path: ptr<u8>,
+    handler: ptr<u8>, options: ptr<u8>, ex: ptr<ptr<u8>>) {
+    if (kind(ctx, path) != 4 || !callable(ctx, handler)) {
+        system_type_fail(ctx, ex, "websocket requires a path and a handler");
+        return;
+    }
+    var bytes: array<u8, 8193>;
+    var size: i64 = encode_host_text(ctx, path, &bytes[0], HTTP_URL_LIMIT + 1, ex);
+    if (deref ex != null) {
+        return;
+    }
+    if (size < 1 || bytes[0] != 47 || !visible_ascii(&bytes[0], size)) {
+        system_type_fail(ctx, ex, "WebSocket path must begin with a slash and use visible ASCII");
+        return;
+    }
+    for (var i: i64 = 0; i < size; i++) {
+        if (bytes[i] == 63 || bytes[i] == 35) {
+            system_type_fail(ctx, ex, "WebSocket route paths cannot include a query or fragment");
+            return;
+        }
+    }
+    var total: i64 = 0;
+    var current: ptr<WebSocketRoute> = deref head;
+    while (current != null) {
+        if (deref current.path_length == size && mem_eq(deref current.path, &bytes[0], size)) {
+            system_type_fail(ctx, ex, "WebSocket path is already registered");
+            return;
+        }
+        total += 1;
+        current = deref current.next;
+    }
+    if (total >= WEBSOCKET_ROUTE_LIMIT) {
+        system_type_fail(ctx, ex, "WebSocket route limit exceeded");
+        return;
+    }
+    var route: ptr<WebSocketRoute> = mem_alloc_zeroed(size_of<WebSocketRoute>() as i64) as ptr<WebSocketRoute>;
+    if (route == null) {
+        system_type_fail(ctx, ex, "cannot allocate WebSocket route");
+        return;
+    }
+    deref route.path = mem_alloc(HTTP_URL_LIMIT + 1);
+    if (deref route.path == null) {
+        destroy_route(ctx, route);
+        system_type_fail(ctx, ex, "cannot allocate WebSocket path");
+        return;
+    }
+    mem_copy(deref route.path, &bytes[0], size + 1);
+    deref route.path_length = size;
+    protect(ctx, handler);
+    deref route.handler = handler;
+    // Option getters can register another route on this listener.
+    deref route.next = deref head;
+    deref head = route;
+    if (options != null && kind(ctx, options) != 0) {
+        route_options(ctx, route, options, ex);
+    }
+    if (deref ex != null) {
+        unlink_route(head, route);
+        destroy_route(ctx, route);
+    } else {
+        deref route.ready = true;
+    }
+}
+
+pub fun find_websocket_route(route: ptr<WebSocketRoute>, request: ptr<HttpRequest>) -> ptr<WebSocketRoute> {
+    var size: i64 = 0;
+    var path: ptr<u8> = deref request.url;
+    while (size < deref request.url_length && path[size] != 63) {
+        size += 1;
+    }
+    while (route != null) {
+        if (deref route.ready && deref route.path_length == size && mem_eq(path, deref route.path, size)) {
+            return route;
+        }
+        route = deref route.next;
+    }
+    return null;
+}
+
+fun valid_key(key: ptr<u8>, size: i64) -> bool {
+    if (size != KEY_BYTES || key[22] != 61 || key[23] != 61) {
+        return false;
+    }
+    var raw: array<u8, 18>;
+    var canonical: array<u8, 25>;
+    return unbase64(&raw[0], key, KEY_BYTES as i32) == 18 &&
+        base64(&canonical[0], &raw[0], 16) == 24 && mem_eq(&canonical[0], key, KEY_BYTES);
+}
+
+fun sign_key(key: ptr<u8>, accept: ptr<u8>) -> bool {
+    var source: array<u8, 60>;
+    var hash: array<u8, 20>;
+    var count: u32 = 0;
+    mem_copy(&source[0], key, KEY_BYTES);
+    mem_copy(&source[24], GUID as ptr<u8>, 36);
+    return digest(&source[0], 60, &hash[0], &count, sha1(), null) == 1 &&
+        count == 20 && base64(accept, &hash[0], 20) == 28;
+}
+
+fun origin_allowed(route: ptr<WebSocketRoute>, origin: ptr<u8>) -> bool {
+    if (deref route.origins == null) {
+        return true;
+    }
+    for (var i: i64 = 0; i < deref route.origin_count; i++) {
+        var allowed: ptr<u8> = deref route.origins + i * (WEBSOCKET_ORIGIN_BYTES + 1);
+        if (origin[0] != 0 && mem_eq_cstr(origin as str, allowed as str)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun combine_offers(offers: ptr<u8>, used: i64, field: ptr<u8>, count: i64) -> i64 {
+    if (count == 0 || count + used + 1 > WEBSOCKET_PROTOCOL_HEADER_BYTES + 1) {
+        return -1;
+    }
+    if (used > 0) {
+        offers[used] = 44;
+        used += 1;
+    }
+    if (count + used > WEBSOCKET_PROTOCOL_HEADER_BYTES) {
+        return -1;
+    }
+    mem_copy(offers + used, field, count);
+    offers[used + count] = 0;
+    return used + count;
+}
+
+fun check_offers(offers: ptr<u8>, size: i64) -> bool {
+    var cursor: i64 = 0;
+    var count: i64 = 0;
+    while (cursor < size) {
+        var prefix: i64 = cursor;
+        while (offers[cursor] == 32 || offers[cursor] == 9) {
+            cursor += 1;
+        }
+        var start: i64 = cursor;
+        while (protocol_token(offers[cursor])) {
+            cursor += 1;
+        }
+        if (cursor == start || cursor - start > WEBSOCKET_PROTOCOL_BYTES) {
+            return false;
+        }
+        if (prefix > 0) {
+            offers[prefix - 1] = 0;
+            var duplicate: bool = token_present(offers, offers + start, cursor - start, false);
+            offers[prefix - 1] = 44;
+            if (duplicate) {
+                return false;
+            }
+        }
+        count += 1;
+        if (count > WEBSOCKET_PROTOCOL_LIMIT) {
+            return false;
+        }
+        while (offers[cursor] == 32 || offers[cursor] == 9) {
+            cursor += 1;
+        }
+        if (cursor == size) {
+            return true;
+        }
+        if (offers[cursor] != 44 || cursor == size - 1) {
+            return false;
+        }
+        cursor += 1;
+    }
+    return size == 0;
+}
+
+fun select_protocol(supported: ptr<u8>, offers: ptr<u8>, selected: ptr<u8>) {
+    var cursor: i64 = 0;
+    while (supported[cursor] != 0) {
+        var start: i64 = cursor;
+        while (protocol_token(supported[cursor])) {
+            cursor += 1;
+        }
+        var count: i64 = cursor - start;
+        if (token_present(offers, supported + start, count, false)) {
+            mem_copy(selected, supported + start, count);
+            selected[count] = 0;
+            return;
+        }
+        if (supported[cursor] == 44) {
+            cursor += 2;
+        }
+    }
+}
+
+pub fun validate_websocket_handshake(request: ptr<HttpRequest>, route: ptr<WebSocketRoute>,
+    result: ptr<WebSocketHandshake>) -> i32 {
+    var headers: ptr<u8> = deref request.headers;
+    var key: ptr<u8> = null;
+    var host: ptr<u8> = null;
+    var host_size: i64 = 0;
+    var got_version: bool = false;
+    var supported_version: bool = false;
+    var got_origin: bool = false;
+    var connection: bool = false;
+    var upgrade: bool = false;
+    var offers: array<u8, 2049>;
+    offers[0] = 0;
+    var offer_size: i64 = 0;
+    (deref result.origin)[0] = 0;
+    (deref result.protocol)[0] = 0;
+    for (var i: i64 = 0; i < deref request.header_count; i++) {
+        var field: ptr<HttpHeader> = deref request.fields + i;
+        var name: str = (headers + deref field.name) as str;
+        var value: ptr<u8> = headers + deref field.value;
+        var count: i64 = deref field.length;
+        while (count > 0 && (value[count - 1] == 32 || value[count - 1] == 9)) {
+            count -= 1;
+        }
+        if (mem_eq_cstr(name, "host")) {
+            host = value;
+            host_size = count;
+        } else if (mem_eq_cstr(name, "upgrade")) {
+            upgrade = upgrade || token_present(value, "websocket" as ptr<u8>, 9, true);
+        } else if (mem_eq_cstr(name, "connection")) {
+            connection = connection || token_present(value, "upgrade" as ptr<u8>, 7, true);
+        } else if (mem_eq_cstr(name, "sec-websocket-key")) {
+            if (key != null || !valid_key(value, count)) {
+                return 400;
+            }
+            key = value;
+        } else if (mem_eq_cstr(name, "sec-websocket-version")) {
+            if (got_version || count == 0) {
+                return 400;
+            }
+            for (var j: i64 = 0; j < count; j++) {
+                if (value[j] < 48 || value[j] > 57) {
+                    return 400;
+                }
+            }
+            got_version = true;
+            supported_version = count == 2 && value[0] == 49 && value[1] == 51;
+        } else if (mem_eq_cstr(name, "origin")) {
+            if (got_origin || count < 1 || count > WEBSOCKET_ORIGIN_BYTES || !visible_ascii(value, count)) {
+                return 400;
+            }
+            got_origin = true;
+            mem_copy(&(deref result.origin)[0], value, count);
+            (deref result.origin)[count] = 0;
+        } else if (mem_eq_cstr(name, "sec-websocket-protocol")) {
+            offer_size = combine_offers(&offers[0], offer_size, value, count);
+            if (offer_size < 0) {
+                return 400;
+            }
+        }
+    }
+    if (key == null || host == null || !upgrade || !connection || !got_version ||
+        !valid_host(host, host_size) || !visible_ascii(deref request.url, deref request.url_length) ||
+        !check_offers(&offers[0], offer_size)) {
+        return 400;
+    }
+    if (!supported_version) {
+        return 426;
+    }
+    if (!origin_allowed(route, &(deref result.origin)[0])) {
+        return 403;
+    }
+    if (!sign_key(key, &(deref result.accept)[0])) {
+        return 503;
+    }
+    select_protocol(&(deref route.protocols)[0], &offers[0], &(deref result.protocol)[0]);
+    var url: ptr<u8> = &(deref result.url)[0];
+    mem_copy(url, "ws://" as ptr<u8>, 5);
+    mem_copy(url + 5, host, host_size);
+    mem_copy(url + 5 + host_size, deref request.url, deref request.url_length);
+    url[5 + host_size + deref request.url_length] = 0;
+    return 101;
+}
+
+pub fun websocket_upgrade_response(handshake: ptr<WebSocketHandshake>) -> HttpOutput {
+    var prefix: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
+    var protocol_header: str = "Sec-WebSocket-Protocol: ";
+    var prefix_size: i64 = mem_len_cstr(prefix);
+    var size: i64 = mem_len_cstr(&(deref handshake.protocol)[0] as str);
+    var result: HttpOutput = HttpOutput { bytes: null, length: 0, capacity: prefix_size + size + 64 };
+    result.bytes = mem_alloc(result.capacity);
+    if (result.bytes == null) {
+        return result;
+    }
+    mem_copy(result.bytes, prefix as ptr<u8>, prefix_size);
+    mem_copy(result.bytes + prefix_size, &(deref handshake.accept)[0], 28);
+    result.length = prefix_size + 28;
+    if (size > 0) {
+        mem_copy(result.bytes + result.length, "\r\n" as ptr<u8>, 2);
+        result.length += 2;
+        var name_size: i64 = mem_len_cstr(protocol_header);
+        mem_copy(result.bytes + result.length, protocol_header as ptr<u8>, name_size);
+        result.length += name_size;
+        mem_copy(result.bytes + result.length, &(deref handshake.protocol)[0], size);
+        result.length += size;
+    }
+    mem_copy(result.bytes + result.length, "\r\n\r\n" as ptr<u8>, 4);
+    result.length += 4;
+    return result;
+}

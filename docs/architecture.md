@@ -12,7 +12,10 @@ jobs. C and C++ connect native ABIs.
 
 ## Execution flow
 
-`runtime/main.wave` calls `app.wave`, which handles the CLI and starts a session.
+`src/main.wave` handles standalone commands, checks the engine, reads launch
+options, applies any requested address space limit, and starts a session.
+It imports the public API of `fig_runtime` from `packages/fig_runtime/src/lib.wave`.
+That package owns the CLI, the JSC host, and all session resources. Its
 `session.wave` creates a context, installs the host APIs, selects evaluation,
 CommonJS, or ES module execution, runs the event loop, reports errors, and
 shuts down the host.
@@ -20,6 +23,11 @@ shuts down the host.
 `host.wave` owns API installation and teardown order. `event_loop.wave` coordinates
 timers, filesystem completions, network activity, child processes, Workers,
 process signals, and engine checkpoints.
+
+The installer delegates version and range matching to `npm_semver`. This library
+only uses the Wave standard library and has no file, engine, or installer state.
+`fig_runtime` declares both `npm_semver` and the vendored `wjson` as direct Vex
+dependencies.
 
 ## Module boundaries
 

@@ -1,12 +1,12 @@
 ---
 title: Home
 nav_order: 1
-description: Documentation for jsrt, an experimental JavaScript runtime written in Wave and powered by JavaScriptCore.
+description: Documentation for Fig, an experimental JavaScript runtime written in Wave and powered by JavaScriptCore.
 ---
 
-# jsrt documentation
+# Fig documentation
 
-jsrt is an experimental JavaScript runtime written in Wave and powered by
+Fig is an experimental JavaScript runtime written in Wave and powered by
 JavaScriptCore. It includes CommonJS and ES modules, selected Node.js and Web
 APIs, and a package installer.
 
@@ -17,8 +17,8 @@ APIs, and a package installer.
 </div>
 
 ```sh
-jsrt hello.js
-jsrt -e "console.log(1 + 1)"
+fig hello.js
+fig -e "console.log(1 + 1)"
 ```
 
 ## Start here
@@ -36,6 +36,6 @@ for source checks, build requirements, and pull requests. The
 [architecture](architecture.md) and [engine reference](engine-source.md) describe
 how the host and JavaScriptCore fit together.
 
-jsrt is under active development. Applications need to be checked against its
+Fig is under active development. Applications need to be checked against its
 supported API subset. Scripts, Workers, and native add-ons run with the host
 process's permissions.

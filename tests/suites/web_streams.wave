@@ -1,5 +1,5 @@
 // Web values, buffers, events and Node/Web stream regressions.
-import("jsrt::tools::support")::{join};
+import("fig_project::tools::support")::{join};
 import("std::fs::file")::{create, write, remove};
 import("std::io::fd")::{io_close};
 import("std::sys::fs")::{ftruncate, mkdir};
@@ -90,6 +90,9 @@ pub fun stream_tests() {
     var module_command: array<str, 3> = [(deref suite.binary) as str, "run", "tests/core_modules.js"];
     expect("querystring, chdir, deep assert and timers/promises regressions", &module_command[0], 3, null, -1, 0, "");
     check("Core module regressions completed", contains((deref suite.output), (deref suite.output_count), "Core module checks passed"));
+    var boundary_command: array<str, 3> = [(deref suite.binary) as str, "run", "tests/boundary_audit.js"];
+    expect("Promise, cancellation, parser and decoder boundary regressions", &boundary_command[0], 3, null, -1, 0, "");
+    check("Boundary regressions completed", contains((deref suite.output), (deref suite.output_count), "0 failed"));
     test("Request fetch preserves TLS refusal and first throwing option getter", "const q=new Request('https://example.test/',{method:'POST',body:'x'}),r=new Request('https://example.test/'),reason={};let later=false;Promise.all([fetch(q,{rejectUnauthorized:false}).catch(e=>console.log(e.message.includes('cannot be disabled'))),fetch(r,{get method(){throw reason},get headers(){later=true}}).catch(e=>console.log(e===reason,later))]);",
         "true\ntrue false\n", 0, "");
     test("FormData and Blob uploads preserve pre-aborted fetch reasons", "const c=new AbortController,reason={};c.abort(reason);const f=new FormData;f.append('name','value');Promise.all([f,new Blob(['x'])].map(body=>fetch('https://example.test/',{method:'POST',body,signal:c.signal}).catch(e=>console.log(e===reason))));",

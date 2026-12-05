@@ -1,8 +1,8 @@
 // Release signature verification and tampering rejection with disposable keys.
-import("jsrt::tools::support")::{join, private_directory, spawn, wait};
-import("jsrt::tools::private_files")::{clean_private_directory};
-import("jsrt::tools::private_files")::{copy_regular};
-import("jsrt::tools::release_sign")::{sign_archive, verify_archive};
+import("fig_project::tools::support")::{join, private_directory, spawn, wait};
+import("fig_project::tools::private_files")::{clean_private_directory};
+import("fig_project::tools::private_files")::{copy_regular};
+import("fig_project::tools::release_sign")::{sign_archive, verify_archive};
 import("std::fs::file")::{write};
 import("std::mem::ops")::{mem_zero};
 import("./harness")::{check, TestState, test_state};

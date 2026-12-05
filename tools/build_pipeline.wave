@@ -7,30 +7,20 @@ import("./release")::{build_release};
 import("std::fs::file")::{rename};
 extern(c, "fflush") fun fflush(stream: ptr<u8>) -> i32;
 
-pub fun build_runtime(compiler: str, cc: str, standard: str, library: str, compatibility: bool, require_tcp: bool,
-    npm_only: bool, probe_worker: bool, probe_only: i32, release_mode: bool, directory: str) -> i32 {
-    var object: str = join(directory, "runtime.o") as str;
-    var args: str = join(directory, "args.o") as str;
-    var bridge: str = join(directory, "bridge.o") as str;
-    var adapter: str = join(directory, "engine.o") as str;
-    var binary: str = join(directory, "jsrt") as str;
+fun compile_native_objects(cc: str, compatibility: bool, directory: str) -> i32 {
     var result: i32 = build_network(cc, directory);
     if (result != 0) {
         return result;
     }
-    result = compile_wave(compiler, standard, "runtime/main.wave", object);
+    result = compile_c(cc, "native/c/engine_jsc.c", join(directory, "engine.o") as str, false);
     if (result != 0) {
         return result;
     }
-    result = compile_c(cc, "native/c/engine_jsc.c", adapter, false);
+    result = compile_c(cc, "native/c/args.c", join(directory, "args.o") as str, false);
     if (result != 0) {
         return result;
     }
-    result = compile_c(cc, "native/c/args.c", args, false);
-    if (result != 0) {
-        return result;
-    }
-    result = compile_c(cc, "native/c/bridge.c", bridge, compatibility);
+    result = compile_c(cc, "native/c/bridge.c", join(directory, "bridge.o") as str, compatibility);
     if (result != 0) {
         return result;
     }
@@ -42,11 +32,50 @@ pub fun build_runtime(compiler: str, cc: str, standard: str, library: str, compa
     if (result != 0) {
         return result;
     }
-    result = compile_cpp(env("CXX", "c++") as str, "native/cpp/node_api.cpp", join(directory, "node-api.o") as str);
+    return compile_cpp(env("CXX", "c++") as str, "native/cpp/node_api.cpp", join(directory, "node-api.o") as str);
+}
+
+fun link_runtime(cc: str, object: str, library: str, binary: str, directory: str) -> i32 {
+    var args: str = join(directory, "args.o") as str;
+    var bridge: str = join(directory, "bridge.o") as str;
+    var adapter: str = join(directory, "engine.o") as str;
+    return link(cc, object, args, adapter, bridge, library, binary, directory, false);
+}
+
+pub fun link_vex_candidate(cc: str, library: str, directory: str, object: str, output: str) -> i32 {
+    var result: i32 = compile_native_objects(cc, false, directory);
     if (result != 0) {
         return result;
     }
-    result = link(cc, object, args, adapter, bridge, library, binary, directory, false);
+    var candidate: str = join(directory, "fig") as str;
+    result = link_runtime(cc, object, library, candidate, directory);
+    if (result != 0) {
+        return result;
+    }
+    var probe: array<str, 3> = [candidate, "-e", "0"];
+    result = run(&probe[0], 3);
+    if (result != 0) {
+        return result;
+    }
+    if (rename(candidate, output) < 0) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fun build_runtime(compiler: str, cc: str, standard: str, library: str, compatibility: bool, require_tcp: bool,
+    npm_only: bool, probe_worker: bool, probe_only: i32, release_mode: bool, directory: str) -> i32 {
+    var object: str = join(directory, "runtime.o") as str;
+    var binary: str = join(directory, "fig") as str;
+    var result: i32 = compile_wave(compiler, standard, "src/main.wave", object);
+    if (result != 0) {
+        return result;
+    }
+    result = compile_native_objects(cc, compatibility, directory);
+    if (result != 0) {
+        return result;
+    }
+    result = link_runtime(cc, object, library, binary, directory);
     if (result != 0) {
         return result;
     }
@@ -74,6 +103,9 @@ pub fun build_runtime(compiler: str, cc: str, standard: str, library: str, compa
     if (result != 0) {
         return result;
     }
+    var args: str = join(directory, "args.o") as str;
+    var bridge: str = join(directory, "bridge.o") as str;
+    var adapter: str = join(directory, "engine.o") as str;
     result = link(cc, test_object, args, adapter, bridge, library, test_binary, directory, true);
     if (result != 0) {
         return result;
@@ -132,10 +164,10 @@ pub fun build_runtime(compiler: str, cc: str, standard: str, library: str, compa
         println("Release validation failed; the previous runtime was not replaced");
         return 1;
     }
-    if (!ensure_directory(destination) || rename(binary, join(destination, "jsrt") as str) < 0) {
+    if (!ensure_directory(destination) || rename(binary, join(destination, "fig") as str) < 0) {
         return 1;
     }
-    println("Built {}/jsrt (Wave + JavaScriptCoreGTK)", destination);
+    println("Built {}/fig (Wave + JavaScriptCoreGTK)", destination);
     if (compatibility) {
         println("Explicit older-engine compatibility build; not latest-engine validation");
     }

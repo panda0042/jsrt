@@ -1,5 +1,5 @@
 // Filesystem, directory, system and owned child-process regressions.
-import("jsrt::tools::support")::{join};
+import("fig_project::tools::support")::{join};
 import("std::fs::file")::{create, write, remove};
 import("std::io::fd")::{io_close, io_pipe};
 import("std::mem::ops")::{mem_copy};
@@ -85,8 +85,8 @@ pub fun system_tests() {
         "done\n", 0, "");
     async_case("signal dispatch wakes a host timer without a TCP handle", "const f=require('fs'),p=process.argv[2];f.writeFileSync(p,'starting');const src=\"const t=setInterval(()=>{},60000);process.once('SIGTERM',()=>{clearInterval(t);console.log('signal')});require('fs').writeFileSync(process.argv[2],'ready');\";const c=require('child_process').spawn(process.execPath,['-e',src,'--',p],{stdio:'inherit'});const t=setInterval(()=>{if(f.existsSync(p)&&f.readFileSync(p,'utf8')==='ready'){clearInterval(t);c.kill('SIGTERM')}},2);c.on('exit',code=>console.log(code));",
         "signal\n0\n", 0, "");
-    test("process metadata reports jsrt and real JSC without Node branding", "console.log(process.platform,process.arch,process.versions.jsrt,typeof process.versions.jsc,process.versions.node===undefined);",
-        "linux x64 0.1.0-dev string true\n", 0, "");
+    test("process metadata reports Fig and preserves the legacy version key", "console.log(process.platform,process.arch,process.versions.fig,typeof process.versions.jsc,process.versions.node===undefined);console.log(process.title,process.release.name,process.versions.fig===process.versions.jsrt);",
+        "linux x64 0.1.0-dev string true\nfig fig true\n", 0, "");
     test("stdio writable streams preserve callbacks and exit events", "process.on('exit',code=>console.log('exit',code));process.stdout.write('bytes',()=>console.log(' callback'));process.stderr.write('error');",
         "bytes callback\nexit 0\n", 0, "error");
     test("util inherits preserves child methods and parent prototype", "const u=require('util');function A(){}A.prototype.a=42;function B(){}B.prototype.b=7;u.inherits(B,A);const b=new B;console.log(b instanceof A,b instanceof B,b.a,b.b,B.super_===A,Object.keys(B).length);",
@@ -272,6 +272,10 @@ pub fun async_tests() {
         "true\n", 0, "");
     test("unhandled Promise rejection is fatal", "Promise.reject(new Error('unhandled reason'));setTimeout(()=>console.log('wrong'),1000);",
         "", 1, "Unhandled Promise rejection");
+    test("Promise brand checks preserve unhandled rejection reporting", "const p=Promise.reject(new Error('brand-unhandled'));require('util').types.isPromise(p);setTimeout(()=>console.log('wrong'),1000);",
+        "", 1, "brand-unhandled");
+    test("failed Promise cloning preserves unhandled rejection reporting", "const p=Promise.reject(new Error('clone-brand-unhandled'));try{structuredClone(p)}catch(e){console.log(e.name)}setTimeout(()=>console.log('wrong'),1000);",
+        "DataCloneError\n", 1, "clone-brand-unhandled");
     test("undefined rejection reason is preserved", "Promise.reject(undefined);setTimeout(()=>console.log('wrong'),1000);",
         "", 1, "undefined");
     test("same-checkpoint rejection handlers suppress fatal policy", "const p=Promise.reject('handled');queueMicrotask(()=>p.catch(v=>console.log(v)));",

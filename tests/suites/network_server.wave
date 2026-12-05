@@ -1,21 +1,21 @@
 // HTTP parsing, responses, dispatch and conditional live TCP fixtures.
-import("jsrt::tools::support")::{join, spawn, wait};
-import("jsrt::runtime::http_headers")::{install_response_headers};
-import("jsrt::runtime::http_values")::{http_native};
-import("jsrt::runtime::http_state")::{free_connection_bytes};
-import("jsrt::runtime::http_protocol")::{HttpRequest, HttpHeader, new_request, feed_request, free_request,
+import("fig_project::tools::support")::{join, spawn, wait};
+import("fig_runtime::http_headers")::{install_response_headers};
+import("fig_runtime::http_values")::{http_native};
+import("fig_runtime::http_state")::{free_connection_bytes};
+import("fig_runtime::http_protocol")::{HttpRequest, HttpHeader, new_request, feed_request, free_request,
     request_method, header_index};
-import("jsrt::runtime::http_response_bytes")::{HttpOutput, encode_response, encode_head_connection};
-import("jsrt::runtime::http_protocol")::{request_keep_alive};
-import("jsrt::runtime::http_state")::{HttpConnection, http_state_storage, HttpHostState};
-import("jsrt::runtime::http_server")::{dispatch_http};
-import("jsrt::runtime::host")::{install_host, shutdown_host};
-import("jsrt::runtime::event_loop")::{run_event_loop};
-import("jsrt::runtime::streams")::{create_stream, stream_invoke};
-import("jsrt::runtime::values")::{plain, put};
-import("jsrt::runtime::values")::{text};
-import("jsrt::runtime::body_collect")::{attach_body};
-import("jsrt::runtime::buffer_core")::{buffer_from_bytes};
+import("fig_runtime::http_response_bytes")::{HttpOutput, encode_response, encode_head_connection};
+import("fig_runtime::http_protocol")::{request_keep_alive};
+import("fig_runtime::http_state")::{HttpConnection, http_state_storage, HttpHostState};
+import("fig_runtime::http_server")::{dispatch_http};
+import("fig_runtime::host")::{install_host, shutdown_host};
+import("fig_runtime::event_loop")::{run_event_loop};
+import("fig_runtime::streams")::{create_stream, stream_invoke};
+import("fig_runtime::values")::{plain, put};
+import("fig_runtime::values")::{text};
+import("fig_runtime::body_collect")::{attach_body};
+import("fig_runtime::buffer_core")::{buffer_from_bytes};
 import("std::mem::layout")::{size_of};
 import("std::fs::file")::{create, fs_read_all, remove};
 import("std::io::fd")::{io_close, io_write_all};
@@ -31,6 +31,7 @@ import("std::time::clock")::{time_now_monotonic_ns};
 import("std::time::sleep")::{time_sleep_ms};
 import("std::process::core")::{proc_kill};
 import("./contexts")::{context_result};
+import("./websocket_server")::{websocket_server_tests};
 import("./harness")::{async_case, check, contains, expect, test, TestState, test_state};
 extern(c, "llhttp_get_error_reason") fun http_error_reason(parser: ptr<u8>) -> ptr<u8>;
 extern(c, "wr_context_create") fun wr_context_create(cls: ptr<u8>) -> ptr<u8>;
@@ -215,6 +216,7 @@ fun http_live_tests() {
     remove(out_path);
     remove(err_path);
     keep_alive_live_tests();
+    websocket_server_tests();
 }
 
 fun keep_alive_live_tests() {

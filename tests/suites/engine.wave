@@ -1,9 +1,10 @@
 // Engine/constructor/addon ABI, metadata, JSON oracle and core JavaScript.
-import("jsrt::tools::support")::{arg, join, absolute};
-import("jsrt::runtime::config")::{engine_supported};
-import("jsrt::runtime::host")::{install_host, shutdown_host};
-import("jsrt::runtime::values")::{put};
-import("jsrt::runtime::values")::{text};
+import("fig_project::tools::support")::{arg, join, absolute};
+import("fig_runtime::config")::{engine_supported, WEBSOCKET_LIMIT, WEBSOCKET_MESSAGE_LIMIT, WEBSOCKET_QUEUE_LIMIT,
+    WEBSOCKET_SERVER_LIMIT, WEBSOCKET_ROUTE_LIMIT, WEBSOCKET_WRITE_TIMEOUT_MS};
+import("fig_runtime::host")::{install_host, shutdown_host};
+import("fig_runtime::values")::{put};
+import("fig_runtime::values")::{text};
 import("wjson")::{JsonDoc, Json, json_parse_bytes, json_ok, json_root, json_free, json_path, json_path_i64,
     json_path_bool, json_str_eq, json_len, JSON_STRICT};
 import("std::fs::file")::{fs_read_all};
@@ -16,6 +17,7 @@ import("./harness")::{check, contains, expect, test, TestState, test_state};
 extern(c, "jsrt_test_constructor_abi") fun test_constructor_abi() -> i32;
 extern(c, "jsrt_worker_engine_available") fun worker_engine_available() -> bool;
 extern(c, "jsrt_clone_engine_available") fun clone_engine_available() -> bool;
+extern(c, "jsrt_ws_protocols") fun websocket_protocols() -> i32;
 extern(c, "wr_context_create") fun wr_context_create(cls: ptr<u8>) -> ptr<u8>;
 extern(c, "wr_context_release") fun wr_context_release(ctx: ptr<u8>);
 extern(c, "wr_string_utf8") fun wr_string_utf8(text: str) -> ptr<u8>;
@@ -95,11 +97,15 @@ pub fun worker_tests() {
 
 pub fun info_tests() {
     var suite: ptr<TestState> = test_state();
-    var expected_features: i64 = 40;
+    var expected_features: i64 = 41;
     if (worker_engine_available()) {
         expected_features += 1;
     }
     if (clone_engine_available()) {
+        expected_features += 1;
+    }
+    var ws: i32 = websocket_protocols();
+    if (ws != 0) {
         expected_features += 1;
     }
     var command: array<str, 2> = [(deref suite.binary) as str, "--info"];
@@ -107,7 +113,7 @@ pub fun info_tests() {
     var doc: JsonDoc = json_parse_bytes((deref suite.output), (deref suite.output_count), 32, JSON_STRICT);
     var root: Json = json_root(doc);
     check("wjson parses native runtime metadata", json_ok(doc) && json_str_eq(json_path(root, "runtime"),
-        "jsrt") && json_str_eq(json_path(root, "implementation"), "Wave") && json_str_eq(json_path(root,
+        "fig") && json_str_eq(json_path(root, "implementation"), "Wave") && json_str_eq(json_path(root,
         "serialization.library"), "wjson") && json_str_eq(json_path(root, "serialization.backend"), "Wave") && json_path_bool(root,
         "serialization.replacesJsonGlobals", false) && json_str_eq(json_path(root, "serialization.version"),
         "0.4.0") && json_str_eq(json_path(root, "serialization.commit"), "ca2a8cd9f029db5d1d6790342ba507efe0d84d32") && json_len(json_path(root,
@@ -146,6 +152,17 @@ pub fun info_tests() {
     var micro: i64 = json_path_i64(root, "engine.micro", -1);
     var patch: i64 = json_path_i64(root, "engine.patch", -1);
     var compatibility: bool = json_path_bool(root, "compatibilityBuild", false);
+    check("metadata reports pure Promise brand ABI", json_path_bool(root, "engine.promiseBrandHostABI", false));
+    check("metadata reports the WebSocket server codec and linked client schemes and limits",
+        json_path_bool(root, "client.ws", (ws & 1) == 0) as i32 == (ws & 1) &&
+        json_path_bool(root, "client.wss", (ws & 2) == 0) as i32 == ((ws & 2) >> 1) &&
+        json_path_i64(root, "limits.webSocketClients", -1) == WEBSOCKET_LIMIT &&
+        json_path_i64(root, "limits.webSocketMessageBytes", -1) == WEBSOCKET_MESSAGE_LIMIT &&
+        json_path_i64(root, "limits.webSocketQueueBytes", -1) == WEBSOCKET_QUEUE_LIMIT &&
+        json_str_eq(json_path(root, "network.webSocketServerCodec"), "wslay") &&
+        json_path_i64(root, "limits.webSocketServerConnections", -1) == WEBSOCKET_SERVER_LIMIT &&
+        json_path_i64(root, "limits.webSocketRoutesPerServer", -1) == WEBSOCKET_ROUTE_LIMIT &&
+        json_path_i64(root, "limits.webSocketServerWriteTimeoutMs", -1) == WEBSOCKET_WRITE_TIMEOUT_MS);
     check("metadata reports an engine and explicit compatibility policy", major >= 0 && minor >= 0 && micro >= 0 && json_str_eq(json_path(root,
         "engine.name"), wr_engine_name()) && (compatibility || engine_supported(major as u32, minor as u32,
         micro as u32, patch as u32)));

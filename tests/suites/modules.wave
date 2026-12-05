@@ -1,6 +1,6 @@
 // CommonJS, ESM, interop and test-command regressions.
-import("jsrt::tools::support")::{join, concat};
-import("jsrt::runtime::esm")::{esm_available};
+import("fig_project::tools::support")::{join, concat};
+import("fig_runtime::esm")::{esm_available};
 import("std::fs::file")::{write, remove};
 import("std::mem::cstr")::{mem_len_cstr};
 import("std::sys::fs")::{Stat, stat, mkdir, rmdir};
@@ -205,7 +205,7 @@ pub fun module_tests() {
         "const = ;", "module.exports=n=>n+1;", "{\"name\":\"한글\",\"__proto__\":{\"value\":1},\"nul\":\"\\u0000\"}",
         "module.exports={index:42};", "{\"main\":\"lib/start.cjs\"}", "module.exports=require('../../../shared');",
         "{\"main\":\".\"}", "module.exports=17;", "{invalid}", "module.exports=()=>require('./shared');",
-        "7", "#!/usr/bin/env jsrt\nmodule.exports=23;", "export default 1;", "null", "globalThis.getterAttempts=(globalThis.getterAttempts||0)+1;Object.defineProperty(module,'exports',{get(){throw new Error('exports getter');},configurable:true});",
+        "7", "#!/usr/bin/env fig\nmodule.exports=23;", "export default 1;", "null", "globalThis.getterAttempts=(globalThis.getterAttempts||0)+1;Object.defineProperty(module,'exports',{get(){throw new Error('exports getter');},configurable:true});",
         "module.exports={value:1};setTimeout(()=>{module.exports={value:2};},1);"];
     for (var i: i64 = 0; i < 20; i++) {
         ok = write(join(root, names[i]) as str, sources[i] as ptr<u8>, mem_len_cstr(sources[i])) >= 0 && ok;
@@ -325,7 +325,7 @@ pub fun module_tests() {
             "true true true true node:crypto\n", 0, "");
         remove(import_path);
         var entry: str = join(root, "entry.js") as str;
-        var source: str = "#!/usr/bin/env jsrt\nreturn;throw new Error('not executed');";
+        var source: str = "#!/usr/bin/env fig\nreturn;throw new Error('not executed');";
         write(entry, source as ptr<u8>, mem_len_cstr(source));
         var check_command: array<str, 3> = [(deref suite.binary) as str, "--check", entry];
         expect("syntax check uses CommonJS function scope and hashbang", &check_command[0], 3, "" as ptr<u8>,

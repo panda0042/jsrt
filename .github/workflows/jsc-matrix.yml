@@ -40,8 +40,8 @@ jobs:
         run: ./bootstrap.sh test --require-tcp --probe-worker-termination
       - name: Record the actual engine and native backends
         run: |
-          ./target/native/jsrt --version
-          ./target/native/jsrt --info
+          ./target/native/fig --version
+          ./target/native/fig --info
       - name: Public npm HTTPS integration
         if: ${{ inputs.run_npm }}
         run: ./bootstrap.sh test-npm --require-tcp

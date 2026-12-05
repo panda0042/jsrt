@@ -27,7 +27,10 @@ fun only_archive(directory: str) -> ptr<u8> {
             break;
         }
         var n: i64 = mem_len_cstr(&bytes[0] as str);
-        if (n > 7 && mem_eq(&bytes[n - 7], ".tar.gz" as ptr<u8>, 7)) {
+        var prefix: str = "fig-linux-x86_64-";
+        var prefix_bytes: i64 = mem_len_cstr(prefix);
+        if (n > prefix_bytes + 7 && mem_eq(&bytes[0], prefix as ptr<u8>, prefix_bytes) &&
+            mem_eq(&bytes[n - 7], ".tar.gz" as ptr<u8>, 7)) {
             result = absolute(join(directory, &bytes[0] as str) as str);
             count += 1;
         }
@@ -135,7 +138,7 @@ pub fun linux_check() -> i32 {
     var extract_release: array<str, 6> = ["/usr/bin/tar", "--no-same-owner", "-xzf", archive, "-C", unpacked];
     ok = ok && run(&extract_tool[0], 4) == 0 && run(&extract_root[0], 6) == 0 && run(&extract_release[0], 6) == 0;
     var proot: str = join(tool, "usr/bin/proot") as str;
-    var bundle: str = join(unpacked, "jsrt-linux-x86_64") as str;
+    var bundle: str = join(unpacked, "fig-linux-x86_64") as str;
     if (ok) {
         // The DNS configuration is data; no host libraries or executable paths are bound.
         var remove_dns: array<str, 3> = ["/usr/bin/rm", "-f", join(rootfs, "etc/resolv.conf") as str];
@@ -147,14 +150,14 @@ pub fun linux_check() -> i32 {
     var install: array<str, 14> = ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends",
         "libcurl4t64", "libarchive13t64", "libicu78", "libstdc++6", "ca-certificates", "openssl", "coreutils-from-gnu", "libssl3t64",
         "coreutils-from-uutils-", "--allow-remove-essential"];
-    var info: array<str, 2> = ["/bundle/bin/jsrt", "--info"];
-    var verify: array<str, 4> = ["/bundle/bin/jsrt-deploy", "verify", "--bundle", "/bundle"];
-    var deploy: array<str, 6> = ["/bundle/bin/jsrt-deploy", "install", "--bundle", "/bundle", "--prefix", "/tmp/jsrt-installed"];
-    var probe: array<str, 2> = ["/tmp/jsrt-installed/bin/jsrt", "/tmp/jsrt-installed/current/checks/probe.js"];
-    var uninstall: array<str, 4> = ["/bundle/bin/jsrt-deploy", "uninstall", "--prefix", "/tmp/jsrt-installed"];
+    var info: array<str, 2> = ["/bundle/bin/fig", "--info"];
+    var verify: array<str, 4> = ["/bundle/bin/fig-deploy", "verify", "--bundle", "/bundle"];
+    var deploy: array<str, 6> = ["/bundle/bin/fig-deploy", "install", "--bundle", "/bundle", "--prefix", "/tmp/fig-installed"];
+    var probe: array<str, 2> = ["/tmp/fig-installed/bin/fig", "/tmp/fig-installed/current/checks/probe.js"];
+    var uninstall: array<str, 4> = ["/bundle/bin/fig-deploy", "uninstall", "--prefix", "/tmp/fig-installed"];
     var package_root: str = join(rootfs, "tmp/compat") as str;
-    var package_install: array<str, 5> = ["/bundle/bin/jsrt", "install", "--project", "/tmp/compat", "--frozen-lockfile"];
-    var package_run: array<str, 4> = ["/bundle/bin/jsrt", "/tmp/compat-case.js", "/tmp/compat", "polka"];
+    var package_install: array<str, 5> = ["/bundle/bin/fig", "install", "--project", "/tmp/compat", "--frozen-lockfile"];
+    var package_run: array<str, 4> = ["/bundle/bin/fig", "/tmp/compat-case.js", "/tmp/compat", "polka"];
     if (ok) {
         ok = mkdir(package_root, 448) == 0 &&
             copy_regular("tests/npm_compat.package.json", join(package_root, "package.json") as str, 384) &&

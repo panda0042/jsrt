@@ -1,19 +1,19 @@
 // Context/thread isolation, host lifecycle and native callback targets.
-import("jsrt::runtime::host")::{install_host, shutdown_host};
-import("jsrt::runtime::event_loop")::{run_event_loop};
-import("jsrt::runtime::values")::{plain, put};
-import("jsrt::runtime::values")::{install_values, shutdown_values, define, text, fail};
-import("jsrt::runtime::json")::{install_json, shutdown_json};
-import("jsrt::runtime::collections")::{install_collections, shutdown_collections, weak_map, weak_set, weak_get};
-import("jsrt::runtime::buffer")::{install_buffer, shutdown_buffer};
-import("jsrt::runtime::events")::{install_events, shutdown_events, events_module};
-import("jsrt::runtime::timers")::{install_timers, shutdown_timers, next_timer_deadline, run_due_timer,
+import("fig_runtime::host")::{install_host, shutdown_host};
+import("fig_runtime::event_loop")::{run_event_loop};
+import("fig_runtime::values")::{plain, put};
+import("fig_runtime::values")::{install_values, shutdown_values, define, text, fail};
+import("fig_runtime::json")::{install_json, shutdown_json};
+import("fig_runtime::collections")::{install_collections, shutdown_collections, weak_map, weak_set, weak_get};
+import("fig_runtime::buffer")::{install_buffer, shutdown_buffer};
+import("fig_runtime::events")::{install_events, shutdown_events, events_module};
+import("fig_runtime::timers")::{install_timers, shutdown_timers, next_timer_deadline, run_due_timer,
     report_job_failure, unhandled_rejection_failed};
-import("jsrt::runtime::system")::{install_system, shutdown_system, system_exit_status};
-import("jsrt::runtime::async_fs")::{install_async_fs, shutdown_async_fs, async_pending, file_completion_fd,
+import("fig_runtime::system")::{install_system, shutdown_system, system_exit_status};
+import("fig_runtime::async_fs")::{install_async_fs, shutdown_async_fs, async_pending, file_completion_fd,
     file_completions_ready, drain_files, wait_for_files};
-import("jsrt::runtime::headers")::{create_headers};
-import("jsrt::runtime::package_io")::{Blob, read_blob, free_blob};
+import("fig_runtime::headers")::{create_headers};
+import("fig_runtime::package_io")::{Blob, read_blob, free_blob};
 import("std::mem::ops")::{mem_eq};
 import("std::mem::cstr")::{mem_eq_cstr};
 import("std::time::clock")::{time_now_monotonic_ns};

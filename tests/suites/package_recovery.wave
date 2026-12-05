@@ -1,6 +1,6 @@
 // Interrupted package transaction and replacement recovery fixtures.
-import("jsrt::tools::support")::{arg, join, spawn, wait};
-import("jsrt::runtime::package_transaction")::{open_transaction, start_transaction_stage, stage_fd,
+import("fig_project::tools::support")::{arg, join, spawn, wait};
+import("fig_runtime::package_transaction")::{open_transaction, start_transaction_stage, stage_fd,
     prepare_publication, publish_transaction_lock, publish_transaction_tree, close_transaction,
     replace_transaction};
 import("std::fs::file")::{fs_read_all, write, remove};

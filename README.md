@@ -1,8 +1,8 @@
-# jsrt
+# Fig
 
 A JavaScript runtime written in Wave and powered by JavaScriptCore.
 
-jsrt provides CommonJS and ES modules, selected Node.js and Web APIs,
+Fig provides CommonJS and ES modules, selected Node.js and Web APIs,
 and a package installer.
 
 **Experimental.** API coverage is incomplete. Check the
@@ -12,10 +12,15 @@ JavaScript runs with the permissions of the host process.
 ## Usage
 
 ```sh
-jsrt app.js
-jsrt -e "console.log('Hello from jsrt')"
-jsrt --info
+fig app.js
+fig -e "console.log('Hello from Fig')"
+fig repl
+fig --info
 ```
+
+The Wave entry point is [src/main.wave](src/main.wave). Local Vex libraries live
+in [packages/](packages/). See the [build instructions](CONTRIBUTING.md#building-and-testing)
+to build Fig with the matching JavaScriptCore.
 
 ## Documentation
 

@@ -5,7 +5,7 @@ nav_order: 5
 
 # Compatibility
 
-jsrt implements selected Node.js and Web APIs. API presence does not imply full
+fig implements selected Node.js and Web APIs. API presence does not imply full
 Node.js, Bun, npm, or WHATWG compatibility. Check the behavior your application
 uses, particularly stream adapters, native add-ons, and package installation.
 
@@ -77,7 +77,8 @@ Ticks scheduled by a Promise job run after the current engine checkpoint.
 
 `process` includes identification fields, environment and arguments, `cwd`,
 `chdir`, exit handling, `hrtime`, `uptime`, `memoryUsage`, and selected process
-events. `process.version` and `versions.jsrt` identify jsrt; `versions.node` is
+events. `process.version` and `versions.fig` identify Fig. The legacy
+`versions.jsrt` key has the same value. `versions.node` is
 absent. `memoryUsage` reports RSS, with JavaScript heap and external-memory fields
 set to zero. Exit codes are integers from 0 through 255.
 
@@ -158,10 +159,120 @@ and apply singleton rules. Fetch exposes separate cookies through
 
 HTTP(S) clients use system libcurl. TLS peer and hostname verification are always
 required. HTTPS-to-HTTP redirects, URL credentials, and automatic environment
-proxies are rejected. Server TLS, protocol upgrades, WebSocket, standalone
-`net`/`tls`/`dns`, and general proxy support are not implemented.
+proxies are rejected. The HTTP listener supports explicit WebSocket upgrades.
+Server TLS, standalone `net`/`tls`/`dns`, and general proxy support are pending.
+
+### WebSocket client
+
+`new WebSocket(url, protocols)` opens an absolute `ws://` or `wss://` URL.
+`http://` and `https://` inputs are normalized to their WebSocket equivalents.
+The client exposes the WebSocket state constants, `send`, `close`,
+`bufferedAmount`, `protocol`, `extensions`, `binaryType`, and `open`, `message`,
+`error`, and `close` events through `EventTarget` and the `on*` properties.
+Send accepts strings, Blob, ArrayBuffer, and ArrayBuffer views. Binary messages
+arrive as Blob by default, or as ArrayBuffer with `binaryType = "arraybuffer"`.
+
+The linked libcurl must enable the requested WebSocket scheme. `fig --info`
+reports `client.ws`, `client.wss`, and the host limits. `wss://` verifies the
+certificate and hostname. `SSL_CERT_FILE` can select a custom CA bundle at
+process launch. Redirects, credentials in the URL, proxy discovery, negotiated
+extensions such as compression are unsupported.
+Fig validates the server's accept token against the single handshake key
+generated and sent by libcurl.
+Each context permits 16 connections. Incoming messages and the outgoing queue
+are limited to 4 MiB each, with at most 256 queued sends and 32 offered
+subprotocols. The send limit counts pending application payload as reported by
+`bufferedAmount`. Fig releases completed 16 KiB segments as the socket writes
+them and can retain the sent prefix of one segment plus queue metadata.
+An exhausted send queue fails the connection. During closing, pending writes
+have a 5-second no-progress deadline starting from the first write attempt.
+The 5-second peer response deadline starts after the Close frame is written.
+With libcurl 8.14 or newer, Fig schedules Pong between outgoing frames while
+continuing to read. With libcurl 8.13, an in-progress frame can defer reads
+because libcurl sends automatic Pong through the same frame encoder. A
+5-second no-progress write deadline bounds that wait.
+The upstream libcurl 8.13 and 8.14 frame decoder can reject a fragmented
+message when a control frame arrives between fragments. That decoder behavior
+was corrected in upstream 8.15.
+
+### WebSocket server
+
+Register routes on an HTTP/1.1 server. Existing HTTP handlers can use the same
+port.
+
+```js
+const http = require('node:http');
+const server = http.createServer((request, response) => response.end('OK'));
+
+server.websocket('/ws', socket => {
+    socket.onmessage = ({data}) => socket.send(data);
+});
+
+server.listen(8080, '127.0.0.1');
+```
+
+`server.websocket(path, handler, options?)` returns the server. It matches the
+request path exactly, keeping the query string in the request metadata. The
+handler receives `(socket, request)` after the 101 response write completes.
+The socket is already open and supports `send`, `close`, `binaryType`,
+`bufferedAmount`, and `message`, `error`, and `close` events. The request
+metadata includes `method`, `url`, `httpVersion`, `headers`, and `protocol`.
+
+- `origins` matches the exact serialized Origin (for example,
+  `https://example.com`). Entries are scheme and authority without a path,
+  query, or fragment. The literal `null` matches an opaque Origin.
+  Omit it to accept any Origin, including requests
+  without Origin. Set an allowlist for browser endpoints that use cookie-based
+  authentication. An empty allowlist rejects every upgrade on that route.
+- `authorize(request)` must return boolean `true` synchronously. Other results
+  return HTTP 403 before the upgrade.
+- `protocols` takes a string or an iterable of strings, in server preference
+  order. Fig selects the first protocol also offered by the client. The
+  connection can open without a subprotocol when there is no overlap.
+
+Register `server.on('error', (error, details) => ...)` to isolate synchronous
+authorization, connection handler, and message listener exceptions, as well as
+rejections from Promises returned by those callbacks.
+`details.phase` names the callback and `details.request` and `details.socket`
+carry the available objects. Authorization exceptions return HTTP 500 when
+the connection remains open after the error listener returns.
+A Promise returned by `authorize` still returns HTTP 403 and any rejection
+reaches the error listener without invoking the Promise's JavaScript
+`then` or `Symbol.species`. A failing connection or message callback starts a
+Close 1011 handshake while its socket is open. If that socket is already closing
+or closed, Fig reports the failure with the original socket and preserves its
+close state. When a callback returns a Promise and there is no server error
+listener, Fig applies its usual unhandled rejection policy. Exceptions from
+WebSocket `error` and `close` event callbacks follow the normal EventTarget
+policy.
+
+The server accepts `ws://` over HTTP/1.1. Terminate TLS in front of Fig for
+public `wss://` endpoints. Compression and the raw Node `upgrade` event are
+pending. Fig uses pinned wslay for frames and reports the codec and limits in
+`fig --info`.
+
+Each context permits 16 upgraded server connections within its 64 HTTP
+connections and 16 routes per listener. A message and the send queue each have
+a 4 MiB limit. The send budget counts pending payload bytes, including an
+outstanding write, and releases completed portions of a partially sent frame.
+Allocated storage can retain the sent prefix of one segment of up to 16 KiB,
+plus queue metadata. The budget and 256-entry limit include queued control
+frames. `bufferedAmount` measures application data. An exhausted queue closes
+the connection. Each pending write has a 5-second I/O deadline. Fig
+allows up to 5 seconds for the peer's Close reply after its own Close write
+completes. At expiry it can consume a bounded number of already ready reads or
+buffered frames to find the reply. If the peer sends Close first, an in-progress frame can finish under
+the write deadline before Fig replies. `server.close()` stops accepting
+connections and starts a Close 1001 handshake with its upgraded sockets.
+`server.closeAllConnections()` immediately starts transport shutdown for all
+owned sockets and updates upgraded sockets to `CLOSING` before returning.
 
 ## Workers and native add-ons
+
+Promise checks in `util.types` and structured cloning use a pure engine brand
+probe. They do not invoke constructor/species getters or mark rejected Promises
+as handled. Promise objects remain non-cloneable even when their prototypes or
+constructors have been changed.
 
 Workers use separate owning threads and contexts with bounded message cloning.
 MessageChannel, transferable objects, and additional structured-clone types
@@ -175,7 +286,26 @@ for available calls and unsupported functionality.
 ## Other missing APIs and tools
 
 Missing modules include `zlib`, `readline`, `tty`, `vm`, `async_hooks`,
-`perf_hooks`, and `module`. `crypto.subtle`, a REPL, watch mode, source maps,
+`perf_hooks`, and `module`. `crypto.subtle`, watch mode, source maps,
 a debugger, profiling tools, and type declarations are not provided.
 
 For installer-specific restrictions, see [Packages](packages.md).
+
+## Boundary behavior
+
+`events.on` subscribes to private AbortSignal state, so cancellation runs before
+user abort listeners and is unaffected by replacing public signal methods.
+Failed iterator construction rolls back its listener registrations. Cleanup
+continues after a removal callback throws, preserving the first exception;
+unsuccessful removals can be retried with `return()`.
+
+`util.parseArgs` retains the first exception from an argument getter and stops
+reading arguments after failure. Grouped short options are processed through the
+whole bounded argument (up to 8,191 UTF-8 bytes), including options beyond the
+64th member. Input is never accepted by silently discarding its suffix.
+Short option names use a single UTF-8 byte; multibyte short names are rejected
+explicitly instead of repeatedly expanding malformed byte fragments.
+
+`StringDecoder` retains only valid incomplete UTF-8 prefixes. Malformed prefixes
+are decoded without collapsing multiple invalid sequences into one replacement
+character; buffered and streaming UTF-8 decoding use the same error handling.

@@ -25,8 +25,8 @@ JS 입력과 기대 결과, 검사 순서·실패 기준은 분리 전과 동일
 병렬 native 콜백은 공통 집계나 JS 핸들을 공유하지 않고, join 후 소유 스레드에서 결과를 검사한다.
 C ABI 선언에는 실제 심볼명을 명시해 Wave 모듈 이동으로 링크 이름이 달라지지 않도록 한다.
 
-Wave는 `../` import를 허용하지 않는다. 테스트 컴파일에만 `--dep=jsrt=.`를 전달해
-`jsrt::runtime::*`, `jsrt::tools::*`로 프로젝트 모듈을 참조한다.
+런타임 및 버전 판정 코드는 각각 `fig_runtime::…`, `npm_semver`로 참조한다.
+테스트 컴파일에만 `--dep=fig_project=.`를 전달해 `fig_project::tools::…`에 접근한다.
 이 설정은 `tools/compiler.wave`의 `compile_test_runner`가 관리한다.
 
 검증은 저장소 루트에서 기존 `./bootstrap.sh build`와 `./bootstrap.sh test`를 사용한다.

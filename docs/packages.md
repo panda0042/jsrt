@@ -5,7 +5,7 @@ nav_order: 4
 
 # Packages
 
-`jsrt install` reads a project's `package.json`, installs dependencies into a
+`fig install` reads a project's `package.json`, installs dependencies into a
 managed `node_modules` tree, and records the resolved graph in `jsrt.lock.wjson`.
 
 ## Install dependencies
@@ -13,14 +13,14 @@ managed `node_modules` tree, and records the resolved graph in `jsrt.lock.wjson`
 Run from the project directory:
 
 ```sh
-jsrt install
+fig install
 ```
 
 Use `--project` to select another directory. Production dependencies are installed
 by default; `--include-dev` also includes the root project's development dependencies.
 
 ```sh
-jsrt install --project ./app --include-dev
+fig install --project ./app --include-dev
 ```
 
 The installer does not run lifecycle scripts or create package `bin` links.
@@ -36,9 +36,9 @@ Packages that require either need additional setup outside the installer.
 | `--update` | Resolve versions again and replace the managed tree and lockfile |
 
 ```sh
-jsrt install --project ./app --frozen-lockfile
-jsrt install --project ./app --offline --replace
-jsrt install --project ./app --update
+fig install --project ./app --frozen-lockfile
+fig install --project ./app --offline --replace
+fig install --project ./app --update
 ```
 
 A normal install does not overwrite an existing `node_modules` directory.
@@ -99,8 +99,8 @@ Verified archives are stored in the project's `.jsrt-cache`. The default budget
 is 256 MiB and 1,024 entries, with older entries removed first.
 
 ```sh
-jsrt cache prune --project ./app
-jsrt cache prune --project ./app --max-mb 64 --max-entries 128
+fig cache prune --project ./app
+fig cache prune --project ./app --max-mb 64 --max-entries 128
 ```
 
 Pruning preserves unrecognized files and does not remove the installed tree.
@@ -121,4 +121,4 @@ they do not establish publisher trust or package-code safety.
 
 The installer limits package count to 256, graph depth to 32, archive size to
 32 MiB, and combined extracted archive and workspace data to 256 MiB. See
-`jsrt --info` for compiled limits and [Security](security.md) for execution boundaries.
+`fig --info` for compiled limits and [Security](security.md) for execution boundaries.

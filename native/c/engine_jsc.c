@@ -64,6 +64,25 @@ int32_t jsrt_clone_proxy_status(void *context, void *value) {
     return probe(context, value) ? 1 : 0;
 }
 
+bool jsrt_promise_brand_available(void) {
+    uint32_t (*version)(void) = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "JSRTBrandABIVersion");
+    return version && version() == 1 && dlsym(RTLD_DEFAULT, "JSRTIsPromise");
+}
+
+bool wr_is_promise(void *context, void *value) {
+    bool (*probe)(void *, void *) = (bool (*)(void *, void *))dlsym(RTLD_DEFAULT, "JSRTIsPromise");
+    return context && value && jsrt_promise_brand_available() && probe && probe(context, value);
+}
+
+bool jsrt_promise_observer_available(void) {
+    return dlsym(RTLD_DEFAULT, "JSRTObservePromiseRejection") != NULL;
+}
+
+bool wr_observe_promise_rejection(void *context, void *value, void *on_rejected) {
+    bool (*observe)(void *, void *, void *) = dlsym(RTLD_DEFAULT, "JSRTObservePromiseRejection");
+    return observe && observe(context, value, on_rejected);
+}
+
 extern bool JSValueIsDate(void *, void *);
 bool wr_is_date(void *context, void *value) {
     return JSValueIsDate(context, value);

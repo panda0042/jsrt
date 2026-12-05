@@ -18,4 +18,4 @@ soak:
 check: test
 
 run:
-	./target/native/jsrt --help
+	./target/native/fig --help

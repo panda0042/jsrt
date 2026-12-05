@@ -5,7 +5,7 @@ nav_order: 8
 
 # JavaScriptCore source and patches
 
-jsrt's engine baseline is WebKitGTK 2.54.1. The engine builder obtains the upstream
+Fig's engine baseline is WebKitGTK 2.54.1. The engine builder obtains the upstream
 archive and verifies it before extracting or patching it:
 
 - Source: <https://webkitgtk.org/releases/webkitgtk-2.54.1.tar.xz>
@@ -45,13 +45,21 @@ export this private boundary.
 The bridge connects synchronous Wave resolution, source, metadata, and value
 callbacks to engine-owned module graphs and Promise evaluation. It does not
 rewrite JavaScript import/export syntax. Runtime detection is reported by
-`engine.moduleHostABI` and `engine.syntheticModuleHostABI` in `jsrt --info`.
+`engine.moduleHostABI` and `engine.syntheticModuleHostABI` in `fig --info`.
 
 Public Workers require Worker ABI v2 and clone ABI v1. Worker termination requests
 use a retained context group; the final VM reference and deferred RunLoop disposal
 are released on the owning Worker thread. `JSRTDrainOwnerRunLoop` performs that
 nonblocking cleanup. `JSRTIsProxy` checks engine object type without user traps.
 These bridges do not impose a JavaScript CPU deadline.
+
+The runtime also requires Promise brand ABI v1 (`JSRTBrandABIVersion` and
+`JSRTIsPromise`). This pure type check does not call user code or change
+unhandled-rejection tracking. `fig --info` reports availability as
+`engine.promiseBrandHostABI`. WebSocket authorization uses the required
+`JSRTObservePromiseRejection` export to attach a reaction without consulting
+user-defined Promise species. Rebuild older engine candidates with the current
+bridge source; having the same WebKitGTK version alone is insufficient.
 
 The [engine ABI reference](https://github.com/potatosl/jsrt/blob/main/native/ENGINE_ABI.md)
 describes handle ownership, public JSC calls, and private extensions.
@@ -60,6 +68,6 @@ describes handle ownership, public JSC calls, and private extensions.
 
 Release bundles retain the engine source information, patches, digest, and
 JavaScriptCore's `Source/JavaScriptCore/COPYING.LIB` notice. JavaScriptCore and
-other dependencies retain their upstream licenses independently of jsrt's MPL-2.0
+other dependencies retain their upstream licenses independently of Fig's MPL-2.0
 license. Follow the source and license information shipped with the exact bundle
 when rebuilding its engine.

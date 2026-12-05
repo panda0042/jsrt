@@ -151,7 +151,7 @@ function deepCases() {
         cursorRight = cursorRight.next;
     }
     equal(assert.strict.deepStrictEqual, assert.deepStrictEqual, 'strict assert exposes deepStrictEqual');
-    if (process.versions.jsrt) {
+    if (process.versions.fig) {
         // jsrt-specific bounds and aliasing; Node has no depth limit and a loose deepEqual.
         throws(() => assert.deepStrictEqual(deepLeft, deepRight), error => error instanceof RangeError, 'depth limit');
         equal(assert.deepEqual, assert.deepStrictEqual, 'deepEqual is the strict comparison here');
@@ -244,13 +244,13 @@ function processIdentityCases() {
     equal(typeof process.release, 'object', 'process.release is an object');
     equal(typeof process.release.name, 'string', 'process.release.name is a string');
     // jsrt reports its own identity and never pretends to be Node.
-    if (process.versions.jsrt !== undefined) {
-        equal(process.title, 'jsrt', 'jsrt title');
-        equal(process.release.name, 'jsrt', 'jsrt release name');
+    if (process.versions.fig !== undefined) {
+        equal(process.title, 'fig', 'fig title');
+        equal(process.release.name, 'fig', 'fig release name');
         equal(process.argv0, process.argv[0], 'argv0 is the original argv[0]');
         equal(process.execArgv.length, 0, 'execArgv is empty');
         equal(process.versions.node, undefined, 'no fake node version');
-        equal(process.version, 'v' + process.versions.jsrt, 'version follows versions.jsrt');
+        equal(process.version, 'v' + process.versions.fig, 'version follows versions.fig');
     }
 }
 
@@ -493,7 +493,7 @@ async function eventsOnceCases() {
     // Bad arguments reject instead of throwing.
     await rejects(EventEmitter.once(5, 'x'), error => error instanceof TypeError, 'non-object emitter rejects');
     // jsrt only accepts string and symbol event names; Node would wait forever on other names.
-    if (process.versions.jsrt !== undefined) {
+    if (process.versions.fig !== undefined) {
         await rejects(EventEmitter.once(emitter), error => error instanceof TypeError, 'missing name rejects');
         await rejects(EventEmitter.once(emitter, 42), error => error instanceof TypeError, 'numeric name rejects');
     }
@@ -901,7 +901,7 @@ function urlSchemeCases() {
 
     // URL objects accept more schemes than the network client, which must stay HTTP(S) only.
     // jsrt rejects these when the Request is built (Node only fails later, in fetch).
-    if (process.versions.jsrt !== undefined) {
+    if (process.versions.fig !== undefined) {
         for (const target of ['file:///etc/passwd', 'ftp://example.com/x', 'ws://example.com/x']) {
             throws(() => new Request(target), error => error instanceof TypeError, 'Request refuses ' + target);
         }

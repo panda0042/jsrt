@@ -122,11 +122,12 @@ pub fun private_directory(parent: str, prefix: str) -> ptr<u8> {
 
 pub fun cleanup(directory: str) -> bool {
     // Delete only known tool-owned artifacts; never recurse over arbitrary paths.
-    var names: array<str, 29> = ["runtime.o", "bridge.o", "args.o", "tests.o", "jsrt", "tests", "source.js",
+    var names: array<str, 34> = ["runtime.o", "bridge.o", "args.o", "tests.o", "fig", "tests", "source.js",
         "stdout", "stderr", "probe.js", "engine.o", "http-api.o", "http-core.o", "http-parser.o", "http-abi.o",
         "network-abi.o", "curl-abi.o", "filesystem-abi.o", "test-threads.o", "node-api.o", "addon.node",
-        "addon-version.node", "addon-init.node", "addon-symbol.node", "addon-api.node", "trace.so", "deploy.o", "jsrt-deploy", "deploy-abi.o"];
-    for (var i: i64 = 0; i < 29; i++) {
+        "addon-version.node", "addon-init.node", "addon-symbol.node", "addon-api.node", "trace.so", "deploy.o",
+        "fig-deploy", "deploy-abi.o", "ws-abi.o", "ws-event.o", "ws-frame.o", "ws-net.o", "ws-queue.o"];
+    for (var i: i64 = 0; i < 34; i++) {
         remove(join(directory, names[i]) as str);
     }
     return rmdir(directory) == 0;

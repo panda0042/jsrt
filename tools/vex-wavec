@@ -1,0 +1,39 @@
+#!/bin/sh
+# Forward Vex's Wave arguments and route the final Fig link to the Wave build tool.
+set -eu
+tools_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$(dirname -- "$tools_dir")
+
+if [ "${1:-}" = 'target/vex/main.o' ]; then
+    exec "$project_dir/bootstrap.sh" --fig-vex-link "$@"
+fi
+
+compiler=${JSRT_WAVEC:-wavec}
+compiler_path=$(command -v "$compiler")
+standard_root=${JSRT_STD_ROOT:-"$(dirname -- "$compiler_path")/std"}
+if [ ! -d "$standard_root" ]; then
+    echo 'Set JSRT_STD_ROOT to the matching Wave standard library.' >&2
+    exit 1
+fi
+
+build_fig=false
+check_only=false
+dry_run=false
+for argument do
+    case "$argument" in
+        src/main.wave) build_fig=true ;;
+        --emit=check) check_only=true ;;
+        --dry-run) dry_run=true ;;
+    esac
+done
+
+if [ "$(pwd -P)" != "$project_dir" ] || [ "$build_fig" = false ] || [ "$check_only" = true ]; then
+    exec "$compiler_path" "--std-root=$standard_root" "$@"
+fi
+
+if [ "$dry_run" = false ]; then
+    # Vex serializes builds for this project. The linked executable is the only retained output.
+    trap 'if [ -f target/vex/main.o ]; then unlink target/vex/main.o; fi' EXIT
+fi
+"$compiler_path" "--std-root=$standard_root" "$@" --target-dir target/vex -o target/vex/fig \
+    --pie -C relocation-model=pie -C "linker=$tools_dir/vex-wavec"

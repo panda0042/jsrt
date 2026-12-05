@@ -1,5 +1,5 @@
 // Permanent diagnostic inventory. Gaps are findings, not conformance passes.
-// Execute only with jsrt/JSC: ./target/native/jsrt tests/audit_matrix.js
+// Execute only with jsrt/JSC: ./target/native/fig tests/audit_matrix.js
 const rows = [];
 function record(id, area, target, matches, observed, priority = 'P2') {
     rows.push({id, area, priority, target, status: matches ? 'confirmed' : 'gap', observed});

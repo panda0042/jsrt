@@ -30,6 +30,9 @@ uint32_t JSRTWorkerABIVersion(void);
 void JSRTDrainOwnerRunLoop(void);
 uint32_t JSRTCloneABIVersion(void);
 bool JSRTIsProxy(void *, void *);
+uint32_t JSRTBrandABIVersion(void);
+bool JSRTIsPromise(void *, void *);
+bool JSRTObservePromiseRejection(void *, void *, void *);
 void *JSRTMakeConstructor(void *, void *, void *);
 
 #ifdef __cplusplus

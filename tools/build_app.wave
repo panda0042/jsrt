@@ -1,7 +1,7 @@
 // Build CLI and engine checks. The root entry point supplies the baseline version.
 import("./support")::{argc, arg, env, join, absolute, executable, ensure_directory, private_directory,
     cleanup};
-import("./build_pipeline")::{build_runtime};
+import("./build_pipeline")::{build_runtime, link_vex_candidate};
 import("./engine_build")::{build_engine};
 import("./trace_native")::{trace_native, worker_leaks};
 import("./soak")::{run_soak};
@@ -16,6 +16,38 @@ import("std::sys::fs")::{rmdir};
 extern(c, "jsrt_probe_engine") fun jsrt_probe_engine(path: str, version: ptr<u32>) -> i32;
 extern(c, "jsrt_engine_has_symbol") fun jsrt_engine_has_symbol(path: str, name: str) -> i32;
 extern(c, "fflush") fun fflush(stream: ptr<u8>) -> i32;
+
+const VEX_OBJECT: str = "target/vex/main.o";
+const VEX_OUTPUT_PREFIX: str = "target/vex/.wave-output-";
+
+// Match the repository compiler profile; Linux x86-64 is the supported native build target.
+fun valid_vex_link() -> bool {
+    if (argc() != 8 || !mem_eq_cstr(arg(2), VEX_OBJECT) ||
+        !mem_eq_cstr(arg(3), "-pie") || !mem_eq_cstr(arg(4), "-o") ||
+        !mem_eq_cstr(arg(6), "-lc") || !mem_eq_cstr(arg(7), "-lm")) {
+        return false;
+    }
+    // wavec gives the linker a temporary output path and publishes it after linking.
+    var output: str = arg(5);
+    var prefix_bytes: i64 = mem_len_cstr(VEX_OUTPUT_PREFIX);
+    var output_bytes: i64 = mem_len_cstr(output);
+    if (output_bytes <= prefix_bytes + 4) {
+        return false;
+    }
+    for (var index: i64 = 0; index < prefix_bytes; index++) {
+        if (output[index] != VEX_OUTPUT_PREFIX[index]) {
+            return false;
+        }
+    }
+    var suffix: i64 = output_bytes - 4;
+    for (var index: i64 = prefix_bytes; index < suffix; index++) {
+        var character: u8 = output[index];
+        if ((character < 48 || character > 57) && character != 45) {
+            return false;
+        }
+    }
+    return mem_eq_cstr((output as ptr<u8> + suffix) as str, ".tmp");
+}
 
 pub fun run(minimum_major: u32, minimum_minor: u32, minimum_micro: u32) -> i32 {
     if (argc() >= 2 && mem_eq_cstr(arg(1), "check-release")) {
@@ -54,6 +86,11 @@ pub fun run(minimum_major: u32, minimum_minor: u32, minimum_micro: u32) -> i32 {
     var probe_worker: bool = false;
     var probe_only: i32 = 0;
     var release_mode: bool = false;
+    var vex_link: bool = argc() >= 2 && mem_eq_cstr(arg(1), "--fig-vex-link");
+    if (vex_link && !valid_vex_link()) {
+        println("Fig's Vex compiler profile requires a Linux x86-64 object and output under target/vex");
+        return 2;
+    }
     var library: ptr<u8> = env("JSRT_JSC_LIBRARY", "");
     if (library == null) {
         println("invalid engine library environment value");
@@ -61,7 +98,7 @@ pub fun run(minimum_major: u32, minimum_minor: u32, minimum_micro: u32) -> i32 {
     }
     var count: i32 = argc();
     var index: i32 = 1;
-    while (index < count) {
+    while (!vex_link && index < count) {
         var option: str = arg(index);
         if (mem_eq_cstr(option, "build")) {
         } else if (mem_eq_cstr(option, "test")) {
@@ -144,13 +181,14 @@ pub fun run(minimum_major: u32, minimum_minor: u32, minimum_micro: u32) -> i32 {
             minimum_minor, minimum_micro);
         return 1;
     }
-    var required: array<str, 20> = ["JSObjectMakeFunction", "JSObjectMakeDeferredPromise", "JSGlobalContextSetUnhandledRejectionCallback",
+    var required: array<str, 23> = ["JSObjectMakeFunction", "JSObjectMakeDeferredPromise", "JSGlobalContextSetUnhandledRejectionCallback",
         "JSObjectMakeConstructor", "JSValueIsArray", "JSValueGetTypedArrayType", "JSObjectMakeTypedArray",
         "JSObjectMakeTypedArrayWithArrayBufferAndOffset", "JSObjectGetTypedArrayBuffer", "JSObjectGetTypedArrayByteLength",
         "JSObjectGetTypedArrayByteOffset", "JSObjectGetTypedArrayBytesPtr", "JSObjectGetArrayBufferByteLength",
         "JSClassCreate", "JSClassRelease", "kJSClassDefinitionEmpty", "JSObjectMakeArrayBufferWithBytesNoCopy",
-        "JSObjectGetArrayBufferBytesPtr", "JSObjectGetPrivate", "JSObjectSetPrivate"];
-    for (var i: i64 = 0; i < 20; i++) {
+        "JSObjectGetArrayBufferBytesPtr", "JSObjectGetPrivate", "JSObjectSetPrivate",
+        "JSRTBrandABIVersion", "JSRTIsPromise", "JSRTObservePromiseRejection"];
+    for (var i: i64 = 0; i < 23; i++) {
         if (jsrt_engine_has_symbol(library as str, required[i]) != 1) {
             println("Engine library is missing required symbol: {}; no runtime was published", required[i]);
             return 1;
@@ -187,8 +225,13 @@ pub fun run(minimum_major: u32, minimum_minor: u32, minimum_micro: u32) -> i32 {
         return 1;
     }
     fflush(null);
-    var result: i32 = build_runtime(compiler as str, cc as str, standard as str, library as str, compatibility,
-        require_tcp, npm_only, probe_worker, probe_only, release_mode, directory as str);
+    var result: i32 = 0;
+    if (vex_link) {
+        result = link_vex_candidate(cc as str, library as str, directory as str, VEX_OBJECT, arg(5));
+    } else {
+        result = build_runtime(compiler as str, cc as str, standard as str, library as str, compatibility,
+            require_tcp, npm_only, probe_worker, probe_only, release_mode, directory as str);
+    }
     if (!cleanup(directory as str)) {
         println("cannot remove owned build artifacts");
         if (result == 0) {

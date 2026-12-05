@@ -5,9 +5,9 @@ nav_order: 6
 
 # Security and execution boundaries
 
-jsrt runs JavaScriptCore in the host process. Scripts, Workers, and native add-ons
+fig runs JavaScriptCore in the host process. Scripts, Workers, and native add-ons
 have the process's filesystem, network, and process permissions. Use only code
-you trust, or provide isolation outside jsrt appropriate to your environment.
+you trust, or provide isolation outside fig appropriate to your environment.
 
 ## Execution and memory
 
@@ -16,11 +16,11 @@ not return can prevent the event loop from processing I/O deadlines.
 
 `--memory-limit-mb` sets the POSIX address-space soft limit (`RLIMIT_AS`). It
 includes engine virtual reservations and does not measure RSS or JavaScript heap
-usage. jsrt does not raise inherited lower limits or the hard limit.
+usage. fig does not raise inherited lower limits or the hard limit.
 
 Most host queues and byte buffers are bounded. These limits do not bound the
 entire process, the JavaScript heap, or the memory inside arbitrary queued objects.
-Use `jsrt --info` to inspect compiled limits.
+Use `fig --info` to inspect compiled limits.
 
 | Resource | Default compiled limit |
 | --- | --- |
@@ -41,7 +41,7 @@ process. Symlink resolution is not a filesystem permission boundary.
 
 Child processes require an absolute executable path and explicit inherited or
 piped stdio. Shell execution, PATH lookup, and custom child environment or working
-directory options are rejected. jsrt tracks and reaps the children it owns.
+directory options are rejected. fig tracks and reaps the children it owns.
 
 Native add-ons are trusted native code. Node-API loading restrictions do not
 prevent memory corruption or access to external resources.
@@ -83,7 +83,7 @@ and refuses unexpected files or ownership conflicts. See
 
 ## Engine and dependencies
 
-jsrt checks its JavaScriptCore version and required ABI exports. The baseline is
+fig checks its JavaScriptCore version and required ABI exports. The baseline is
 2.54.1 with project patches for modules, Workers, and cloning. Native dependencies
 retain their own licenses and security-update requirements; installed versions
-are reported by `jsrt --info`.
+are reported by `fig --info`.

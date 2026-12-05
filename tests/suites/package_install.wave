@@ -1,11 +1,11 @@
 // Package installation, workspaces and dependency policy regressions.
-import("jsrt::tools::support")::{join, concat, absolute};
-import("jsrt::tools::private_files")::{clean_private_directory};
-import("jsrt::runtime::package_cache")::{cache_filename, read_cached_archive, store_cached_archive,
+import("fig_project::tools::support")::{join, concat, absolute};
+import("fig_project::tools::private_files")::{clean_private_directory};
+import("fig_runtime::package_cache")::{cache_filename, read_cached_archive, store_cached_archive,
     prune_archive_cache};
-import("jsrt::runtime::package_io")::{Blob, read_blob, free_blob, integrity, begin_install, ensure_directory,
+import("fig_runtime::package_io")::{Blob, read_blob, free_blob, integrity, begin_install, ensure_directory,
     create_file, end_install, install_checkpoint, rollback_install};
-import("jsrt::runtime::package_transaction")::{open_transaction, start_transaction_stage, close_transaction};
+import("fig_runtime::package_transaction")::{open_transaction, start_transaction_stage, close_transaction};
 import("wjson")::{JsonWriter, json_writer_new, json_writer_free, json_writer_finish, json_writer_len,
     json_begin_object, json_end_object, json_key, json_field_str, json_field_i64, json_field_bool};
 import("std::fs::file")::{create, write, remove};

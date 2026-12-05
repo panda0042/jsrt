@@ -1,14 +1,13 @@
 // Version selection, semver and archive-cache capacity regressions.
-import("jsrt::tools::support")::{join, concat, private_directory};
-import("jsrt::tools::private_files")::{clean_private_directory};
-import("jsrt::runtime::package_version")::{Version, parse_version, compare_versions};
-import("jsrt::runtime::package_semver")::{valid_range, satisfies};
-import("jsrt::runtime::package_versions")::{select_version, registry_exact_version};
-import("jsrt::runtime::package_versions")::{select_peer_version};
-import("jsrt::runtime::package_graph")::{graph_clear, record_peer};
-import("jsrt::runtime::package_cache")::{cache_filename, read_cached_archive, store_cached_archive};
-import("jsrt::runtime::package_io")::{Blob, free_blob, integrity};
-import("jsrt::runtime::package_transaction")::{open_transaction, start_transaction_stage, close_transaction};
+import("fig_project::tools::support")::{join, concat, private_directory};
+import("fig_project::tools::private_files")::{clean_private_directory};
+import("npm_semver")::{Version, parse_version, compare_versions, valid_range, satisfies};
+import("fig_runtime::package_versions")::{select_version, registry_exact_version};
+import("fig_runtime::package_versions")::{select_peer_version};
+import("fig_runtime::package_graph")::{graph_clear, record_peer};
+import("fig_runtime::package_cache")::{cache_filename, read_cached_archive, store_cached_archive};
+import("fig_runtime::package_io")::{Blob, free_blob, integrity};
+import("fig_runtime::package_transaction")::{open_transaction, start_transaction_stage, close_transaction};
 import("wjson")::{JsonDoc, json_parse_bytes, json_ok, json_root, json_free, JSON_STRICT};
 import("std::fs::file")::{write};
 import("std::mem::ops")::{mem_eq, mem_zero};

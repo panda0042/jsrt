@@ -1,0 +1,820 @@
+// libcurl owns DNS, TLS, masking, and frame decoding. Fig validates the handshake
+// independently and manages message assembly and the connection's native buffers.
+import("std::mem::alloc")::{mem_alloc, mem_alloc_zeroed, mem_free};
+import("std::mem::layout")::{size_of};
+import("std::mem::ops")::{mem_copy, mem_eq};
+import("std::mem::cstr")::{mem_len_cstr, mem_eq_cstr};
+import("std::time::clock")::{time_now_monotonic_ns};
+import("std::env::environ")::{env_get, env_exists};
+import("./config")::{HTTP_HEADER_LIMIT, CLIENT_CONNECT_TIMEOUT_MS, WEBSOCKET_MESSAGE_LIMIT, WEBSOCKET_QUEUE_LIMIT,
+    WEBSOCKET_QUEUE_ENTRIES, WEBSOCKET_PROTOCOL_BYTES, WEBSOCKET_PROTOCOL_HEADER_BYTES, WEBSOCKET_CLOSE_TIMEOUT_MS,
+    WEBSOCKET_WRITE_TIMEOUT_MS};
+
+extern(c, "curl_easy_init") fun easy_init() -> ptr<u8>;
+extern(c, "curl_easy_cleanup") fun easy_cleanup(easy: ptr<u8>);
+extern(c, "curl_multi_add_handle") fun add_handle(multi: ptr<u8>, easy: ptr<u8>) -> i32;
+extern(c, "curl_multi_remove_handle") fun remove_handle(multi: ptr<u8>, easy: ptr<u8>) -> i32;
+extern(c, "curl_slist_append") fun append_header(list: ptr<u8>, line: str) -> ptr<u8>;
+extern(c, "curl_slist_free_all") fun free_headers(list: ptr<u8>);
+extern(c, "curl_ws_send") fun send_frame(easy: ptr<u8>, bytes: ptr<u8>, length: i64, sent: ptr<i64>,
+    frame_size: i64, flags: u32) -> i32;
+extern(c, "jsrt_ws_receive") fun receive_frame(easy: ptr<u8>, bytes: ptr<u8>, size: i64, length: ptr<i64>,
+    flags: ptr<u32>, offset: ptr<i64>, left: ptr<i64>) -> i32;
+extern(c, "jsrt_ws_socket") fun socket(easy: ptr<u8>) -> i32;
+extern(c, "jsrt_ws_handshake_callbacks") fun handshake_callbacks(easy: ptr<u8>, connection: ptr<u8>) -> i32;
+extern(c, "jsrt_curl_version_number") fun curl_version_number() -> u32;
+extern(c, "jsrt_curl_get_long") fun get_long(easy: ptr<u8>, option: i32) -> i64;
+extern(c, "jsrt_curl_set_long") fun set_long(easy: ptr<u8>, option: i32, value: i64) -> i32;
+extern(c, "jsrt_curl_set_ptr") fun set_ptr(easy: ptr<u8>, option: i32, value: ptr<u8>) -> i32;
+extern(c, "EVP_EncodeBlock") fun base64(destination: ptr<u8>, bytes: ptr<u8>, size: i32) -> i32;
+extern(c, "EVP_Digest") fun digest(bytes: ptr<u8>, size: i64, destination: ptr<u8>, length: ptr<u32>,
+    algorithm: ptr<u8>, engine: ptr<u8>) -> i32;
+extern(c, "EVP_sha1") fun sha1() -> ptr<u8>;
+
+const CURLOPT_URL: i32 = 10002;
+const CURLOPT_PROXY: i32 = 10004;
+const CURLOPT_HTTPHEADER: i32 = 10023;
+const CURLOPT_FOLLOWLOCATION: i32 = 52;
+const CURLOPT_VERBOSE: i32 = 41;
+const CURLOPT_SSL_VERIFYPEER: i32 = 64;
+const CURLOPT_CAINFO: i32 = 10065;
+const CURLOPT_SSL_VERIFYHOST: i32 = 81;
+const CURLOPT_HTTP_VERSION: i32 = 84;
+const CURL_HTTP_VERSION_1_1: i64 = 2;
+const CURLOPT_NOSIGNAL: i32 = 99;
+const CURLOPT_CONNECT_ONLY: i32 = 141;
+const CURLOPT_TIMEOUT_MS: i32 = 155;
+const CURLOPT_CONNECTTIMEOUT_MS: i32 = 156;
+const CURLOPT_PROTOCOLS_STR: i32 = 10318;
+const CURLOPT_WS_OPTIONS: i32 = 320;
+const CURLINFO_RESPONSE_CODE: i32 = 2097154;
+const ACCEPT_HEADER: u32 = 1;
+const UPGRADE_HEADER: u32 = 2;
+const CONNECTION_HEADER: u32 = 4;
+const SUBPROTOCOL_HEADER: u32 = 8;
+const EXTENSIONS_HEADER: u32 = 16;
+const CURLE_AGAIN: i32 = 81;
+const CURL_MANUAL_PONG: u32 = 0x080e00;
+const CURLWS_NOAUTOPONG: i64 = 2;
+pub const WS_TEXT: u32 = 1;
+pub const WS_BINARY: u32 = 2;
+const WS_CONT: u32 = 4;
+const WS_CLOSE: u32 = 8;
+const WS_PING: u32 = 16;
+const WS_OFFSET: u32 = 32;
+const WS_PONG: u32 = 64;
+pub const IO_BLOCKED: i32 = 0;
+pub const IO_PROGRESS: i32 = 1;
+pub const IO_MESSAGE: i32 = 2;
+pub const IO_CLOSE: i32 = 3;
+pub const IO_FAILURE: i32 = -1;
+pub const IO_TOO_LARGE: i32 = -2;
+pub const IO_PROTOCOL_ERROR: i32 = -3;
+const READ_CHUNK: i64 = 8192;
+const SEND_CHUNK: i64 = 16384;
+const WEBSOCKET_KEY_BYTES: i64 = 24;
+const WEBSOCKET_KEY_LINE_BYTES: i64 = 64;
+pub const CLOSE_PAYLOAD_BYTES: i64 = 125;
+
+struct OutgoingChunk {
+    next: ptr<OutgoingChunk>;
+    length: i64;
+}
+
+struct Outgoing {
+    next: ptr<Outgoing>;
+    chunk: ptr<OutgoingChunk>;
+    chunk_offset: i64;
+    remaining: i64;
+    frame_size: i64;
+    flags: u32;
+    started: bool;
+}
+pub struct WebSocketConnection {
+    reserved: bool;
+    owner: ptr<u8>;
+    easy: ptr<u8>;
+    added: bool;
+    fd: i32;
+    connected: bool;
+    legacy_auto_pong: bool;
+    failed: bool;
+    headers: ptr<u8>;
+    accept: array<u8, 29>;
+    request_key_seen: bool;
+    request_key_valid: bool;
+    request_line_size: i64;
+    request_line: array<u8, 64>;
+    offers: ptr<u8>;
+    selected: array<u8, 256>;
+    header_bytes: i64;
+    header_fields: u32;
+    invalid_headers: bool;
+    head: ptr<Outgoing>;
+    tail: ptr<Outgoing>;
+    queue_count: i64;
+    buffered: i64;
+    message: ptr<u8>;
+    message_capacity: i64;
+    message_length: i64;
+    message_type: u32;
+    write_deadline: i64;
+    close_deadline: i64;
+    close_requested: bool;
+    close_started: bool;
+    close_sent: bool;
+    peer_closed: bool;
+    sent_close_offset: i64;
+    sent_close_length: i64;
+    sent_close: array<u8, 125>;
+    received_close_length: i64;
+    received_close: array<u8, 125>;
+    received_ping: array<u8, 125>;
+    pending_pong_length: i64;
+    pending_pong: array<u8, 125>;
+    writing_pong_length: i64;
+    writing_pong_offset: i64;
+    writing_pong: array<u8, 125>;
+    data_after_pong: bool;
+}
+
+fun add_header(c: ptr<WebSocketConnection>, line: str) -> bool {
+    var updated: ptr<u8> = append_header(deref c.headers, line);
+    if (updated == null) {
+        return false;
+    }
+    deref c.headers = updated;
+    return true;
+}
+
+fun expected_accept(c: ptr<WebSocketConnection>, key: ptr<u8>) -> bool {
+    var source: array<u8, 60>;
+    var guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    mem_copy(&source[0], key, WEBSOCKET_KEY_BYTES);
+    mem_copy(&source[WEBSOCKET_KEY_BYTES], guid as ptr<u8>, 36);
+    var hash: array<u8, 20>;
+    var size: u32 = 0;
+    return digest(&source[0], 60, &hash[0], &size, sha1(), null) == 1 && size == 20 &&
+        base64(&(deref c.accept)[0], &hash[0], 20) == 28;
+}
+
+fun configure_trust(easy: ptr<u8>) -> bool {
+    var path: array<u8, 8192>;
+    var size: i64 = env_get("SSL_CERT_FILE", &path[0], 8192);
+    if (size > 0) {
+        return set_ptr(easy, CURLOPT_CAINFO, &path[0]) == 0;
+    }
+    return size == 0 || !env_exists("SSL_CERT_FILE");
+}
+
+pub fun start_connection(c: ptr<WebSocketConnection>, multi: ptr<u8>, url: ptr<u8>, offers: ptr<u8>,
+    offer_length: i64) -> bool {
+    deref c.easy = easy_init();
+    deref c.fd = -1;
+    deref c.write_deadline = -1;
+    deref c.close_deadline = -1;
+    deref c.legacy_auto_pong = curl_version_number() < CURL_MANUAL_PONG;
+    deref c.pending_pong_length = -1;
+    deref c.writing_pong_length = -1;
+    if (deref c.easy == null) {
+        return false;
+    }
+    if (offer_length > 0) {
+        deref c.offers = mem_alloc(WEBSOCKET_PROTOCOL_HEADER_BYTES + 1);
+        if (deref c.offers == null) {
+            return false;
+        }
+        mem_copy(deref c.offers, offers, offer_length + 1);
+        var line: array<u8, 2073>;
+        var prefix: str = "Sec-WebSocket-Protocol: ";
+        mem_copy(&line[0], prefix as ptr<u8>, 24);
+        mem_copy(&line[24], offers, offer_length + 1);
+        if (!add_header(c, &line[0] as str)) {
+            return false;
+        }
+    }
+    var easy: ptr<u8> = deref c.easy;
+    if ((!deref c.legacy_auto_pong && set_long(easy, CURLOPT_WS_OPTIONS, CURLWS_NOAUTOPONG) != 0) ||
+        set_ptr(easy, CURLOPT_URL, url) != 0 ||
+        set_ptr(easy, CURLOPT_PROXY, "" as ptr<u8>) != 0 ||
+        set_ptr(easy, CURLOPT_PROTOCOLS_STR, "ws,wss" as ptr<u8>) != 0 ||
+        set_ptr(easy, CURLOPT_HTTPHEADER, deref c.headers) != 0 ||
+        set_long(easy, CURLOPT_FOLLOWLOCATION, 0) != 0 ||
+        set_long(easy, CURLOPT_SSL_VERIFYPEER, 1) != 0 ||
+        set_long(easy, CURLOPT_SSL_VERIFYHOST, 2) != 0 ||
+        !configure_trust(easy) ||
+        set_long(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1) != 0 ||
+        set_long(easy, CURLOPT_NOSIGNAL, 1) != 0 ||
+        set_long(easy, CURLOPT_CONNECT_ONLY, 2) != 0 ||
+        set_long(easy, CURLOPT_CONNECTTIMEOUT_MS, CLIENT_CONNECT_TIMEOUT_MS) != 0 ||
+        set_long(easy, CURLOPT_TIMEOUT_MS, CLIENT_CONNECT_TIMEOUT_MS) != 0 ||
+        handshake_callbacks(easy, c as ptr<u8>) != 0 || add_handle(multi, easy) != 0) {
+        return false;
+    }
+    deref c.added = true;
+    return true;
+}
+
+fun lowercase(octet: u8) -> u8 {
+    if (octet >= 65 && octet <= 90) {
+        return octet + 32;
+    }
+    return octet;
+}
+
+fun request_header(c: ptr<WebSocketConnection>, line: ptr<u8>, size: i64) {
+    if (size >= 4 && mem_eq(line, "GET " as ptr<u8>, 4)) {
+        deref c.request_key_seen = false;
+        deref c.request_key_valid = false;
+        return;
+    }
+    var name: ptr<u8> = "sec-websocket-key:" as ptr<u8>;
+    var start: i64 = 18;
+    if (size < start) {
+        return;
+    }
+    for (var i: i64 = 0; i < start; i++) {
+        if (lowercase(line[i]) != name[i]) {
+            return;
+        }
+    }
+    if (deref c.request_key_seen) {
+        deref c.request_key_valid = false;
+        return;
+    }
+    deref c.request_key_seen = true;
+    if (size > WEBSOCKET_KEY_LINE_BYTES) {
+        return;
+    }
+    while (start < size && (line[start] == 32 || line[start] == 9)) {
+        start += 1;
+    }
+    while (size > start && (line[size - 1] == 13 || line[size - 1] == 32 || line[size - 1] == 9)) {
+        size -= 1;
+    }
+    deref c.request_key_valid = size - start == WEBSOCKET_KEY_BYTES && expected_accept(c, line + start);
+}
+
+// Older libcurl releases append their own key even when a custom one was set.
+// Track the key actually sent so handshake validation still happens in Fig.
+export(c) fun jsrt_websocket_request_headers(easy: ptr<u8>, bytes: ptr<u8>, length: i64, data: ptr<u8>) {
+    var c: ptr<WebSocketConnection> = data as ptr<WebSocketConnection>;
+    if (c == null || deref c.easy != easy) {
+        return;
+    }
+    var line: ptr<u8> = &(deref c.request_line)[0];
+    for (var i: i64 = 0; i < length; i++) {
+        var size: i64 = deref c.request_line_size;
+        if (bytes[i] == 10) {
+            request_header(c, line, size);
+            deref c.request_line_size = 0;
+        } else if (size < WEBSOCKET_KEY_LINE_BYTES) {
+            line[size] = bytes[i];
+            deref c.request_line_size += 1;
+        } else {
+            // Keep only the bounded prefix of a request target or header line.
+            deref c.request_line_size = WEBSOCKET_KEY_LINE_BYTES + 1;
+        }
+    }
+}
+
+// A comma-separated token match, with HTTP optional whitespace at token boundaries.
+pub fun token_present(list: ptr<u8>, token: ptr<u8>, size: i64, insensitive: bool) -> bool {
+    var offset: i64 = 0;
+    while (list[offset] != 0) {
+        while (list[offset] == 32 || list[offset] == 9) {
+            offset += 1;
+        }
+        var start: i64 = offset;
+        while (list[offset] != 0 && list[offset] != 44) {
+            offset += 1;
+        }
+        var end: i64 = offset;
+        while (end > start && (list[end - 1] == 32 || list[end - 1] == 9)) {
+            end -= 1;
+        }
+        if (end - start == size) {
+            var length: i64 = 0;
+            while (length < size) {
+                var a: u8 = list[start + length];
+                var b: u8 = token[length];
+                if (insensitive) {
+                    a = lowercase(a);
+                    b = lowercase(b);
+                }
+                if (a != b) {
+                    break;
+                }
+                length += 1;
+            }
+            if (length == size) {
+                return true;
+            }
+        }
+        if (list[offset] == 44) {
+            offset += 1;
+        }
+    }
+    return false;
+}
+
+fun response_field(name: str) -> u32 {
+    if (mem_eq_cstr(name, "sec-websocket-accept")) {
+        return ACCEPT_HEADER;
+    }
+    if (mem_eq_cstr(name, "upgrade")) {
+        return UPGRADE_HEADER;
+    }
+    if (mem_eq_cstr(name, "connection")) {
+        return CONNECTION_HEADER;
+    }
+    if (mem_eq_cstr(name, "sec-websocket-protocol")) {
+        return SUBPROTOCOL_HEADER;
+    }
+    if (mem_eq_cstr(name, "sec-websocket-extensions")) {
+        return EXTENSIONS_HEADER;
+    }
+    return 0;
+}
+
+fun check_response_field(c: ptr<WebSocketConnection>, field: u32, value: ptr<u8>, length: i64) -> bool {
+    if (field == ACCEPT_HEADER) {
+        return deref c.request_key_valid && length == 28 && mem_eq(value, &(deref c.accept)[0], 28);
+    }
+    if (field == UPGRADE_HEADER) {
+        return token_present(value, "websocket" as ptr<u8>, 9, true);
+    }
+    if (field == CONNECTION_HEADER) {
+        return token_present(value, "upgrade" as ptr<u8>, 7, true);
+    }
+    if (field == SUBPROTOCOL_HEADER && deref c.offers != null && length > 0 &&
+        length <= WEBSOCKET_PROTOCOL_BYTES && token_present(deref c.offers, value, length, false)) {
+        mem_copy(&(deref c.selected)[0], value, length + 1);
+        return true;
+    }
+    return false;
+}
+
+// curl already parses the response. Its callback exposes the status-line boundary
+// so a 100 or 103 response cannot supply fields missing from the final 101.
+export(c) fun jsrt_websocket_header(bytes: ptr<u8>, unit: i64, count: i64, data: ptr<u8>) -> i64 {
+    var c: ptr<WebSocketConnection> = data as ptr<WebSocketConnection>;
+    if (unit != 1 || count < 0 || count > HTTP_HEADER_LIMIT - deref c.header_bytes) {
+        return 0;
+    }
+    deref c.header_bytes += count;
+    if (count >= 5 && mem_eq(bytes, "HTTP/" as ptr<u8>, 5)) {
+        deref c.header_fields = 0;
+        deref c.invalid_headers = count < 12 || !mem_eq(bytes, "HTTP/1.1 " as ptr<u8>, 9);
+        (deref c.selected)[0] = 0;
+        return count;
+    }
+    if (count <= 2) {
+        return count;
+    }
+    if (bytes[0] == 32 || bytes[0] == 9) {
+        deref c.invalid_headers = true;
+        return count;
+    }
+    var name: array<u8, 32>;
+    var separator: i64 = 0;
+    while (separator < count && separator < 31 && bytes[separator] != 58) {
+        name[separator] = lowercase(bytes[separator]);
+        separator += 1;
+    }
+    if (separator == count || separator == 31) {
+        return count;
+    }
+    name[separator] = 0;
+    var field: u32 = response_field(&name[0] as str);
+    if (field == 0) {
+        return count;
+    }
+    var start: i64 = separator + 1;
+    var end: i64 = count;
+    while (start < end && (bytes[start] == 32 || bytes[start] == 9)) {
+        start += 1;
+    }
+    while (end > start && (bytes[end - 1] == 13 || bytes[end - 1] == 10 || bytes[end - 1] == 32 || bytes[end - 1] == 9)) {
+        end -= 1;
+    }
+    var value: array<u8, 16385>;
+    for (var i: i64 = start; i < end; i++) {
+        if (bytes[i] == 0 || bytes[i] == 13 || bytes[i] == 10) {
+            deref c.invalid_headers = true;
+            return count;
+        }
+        value[i - start] = bytes[i];
+    }
+    value[end - start] = 0;
+    var found: bool = check_response_field(c, field, &value[0], end - start);
+    if (field == UPGRADE_HEADER || field == CONNECTION_HEADER) {
+        // These list-valued fields may arrive on multiple header lines.
+        if (found) {
+            deref c.header_fields = deref c.header_fields | field;
+        }
+        return count;
+    }
+    if ((deref c.header_fields & field) != 0 || !found) {
+        deref c.invalid_headers = true;
+    }
+    deref c.header_fields = deref c.header_fields | field;
+    return count;
+}
+
+pub fun finish_handshake(c: ptr<WebSocketConnection>) -> bool {
+    var easy: ptr<u8> = deref c.easy;
+    if (set_long(easy, CURLOPT_VERBOSE, 0) != 0) {
+        return false;
+    }
+    var expected: u32 = ACCEPT_HEADER | UPGRADE_HEADER | CONNECTION_HEADER;
+    if (deref c.offers != null) {
+        expected = expected | SUBPROTOCOL_HEADER;
+    }
+    if (get_long(easy, CURLINFO_RESPONSE_CODE) != 101 || deref c.invalid_headers ||
+        deref c.header_fields != expected) {
+        return false;
+    }
+    deref c.fd = socket(easy);
+    deref c.connected = deref c.fd >= 0;
+    return deref c.connected;
+}
+
+fun chunk_bytes(chunk: ptr<OutgoingChunk>) -> ptr<u8> {
+    return (chunk as ptr<u8>) + size_of<OutgoingChunk>() as i64;
+}
+
+fun pop_chunk(entry: ptr<Outgoing>) {
+    var chunk: ptr<OutgoingChunk> = deref entry.chunk;
+    deref entry.chunk = deref chunk.next;
+    deref entry.chunk_offset = 0;
+    mem_free(chunk as ptr<u8>, size_of<OutgoingChunk>() as i64 + deref chunk.length);
+}
+
+fun free_outgoing(entry: ptr<Outgoing>) {
+    while (deref entry.chunk != null) {
+        pop_chunk(entry);
+    }
+    mem_free(entry as ptr<u8>, size_of<Outgoing>() as i64);
+}
+
+pub fun enqueue_message(c: ptr<WebSocketConnection>, bytes: ptr<u8>, length: i64, flags: u32) -> bool {
+    if (length > WEBSOCKET_QUEUE_LIMIT - deref c.buffered || deref c.queue_count >= WEBSOCKET_QUEUE_ENTRIES) {
+        return false;
+    }
+    var entry: ptr<Outgoing> = mem_alloc_zeroed(size_of<Outgoing>() as i64) as ptr<Outgoing>;
+    if (entry == null) {
+        return false;
+    }
+    var last: ptr<OutgoingChunk> = null;
+    var offset: i64 = 0;
+    while (offset < length) {
+        var size: i64 = length - offset;
+        if (size > SEND_CHUNK) {
+            size = SEND_CHUNK;
+        }
+        var chunk: ptr<OutgoingChunk> = mem_alloc(size_of<OutgoingChunk>() as i64 + size) as ptr<OutgoingChunk>;
+        if (chunk == null) {
+            free_outgoing(entry);
+            return false;
+        }
+        deref chunk.length = size;
+        deref chunk.next = null;
+        mem_copy(chunk_bytes(chunk), bytes + offset, size);
+        if (last == null) {
+            deref entry.chunk = chunk;
+        } else {
+            deref last.next = chunk;
+        }
+        last = chunk;
+        offset += size;
+    }
+    deref entry.remaining = length;
+    deref entry.flags = flags;
+    if (length > SEND_CHUNK) {
+        // Storage boundaries must not introduce additional WebSocket frames.
+        deref entry.flags = flags | WS_OFFSET;
+        deref entry.frame_size = length;
+    }
+    if (deref c.tail == null) {
+        deref c.head = entry;
+    } else {
+        var tail: ptr<Outgoing> = deref c.tail;
+        deref tail.next = entry;
+    }
+    deref c.tail = entry;
+    deref c.queue_count += 1;
+    deref c.buffered += length;
+    return true;
+}
+
+fun pop_outgoing(c: ptr<WebSocketConnection>) {
+    var entry: ptr<Outgoing> = deref c.head;
+    deref c.head = deref entry.next;
+    if (deref c.head == null) {
+        deref c.tail = null;
+    }
+    deref c.queue_count -= 1;
+    free_outgoing(entry);
+}
+
+// Once curl has started framing a message it must finish it before the close
+// response. Data messages that have never been handed to curl can be dropped.
+fun discard_unsent(c: ptr<WebSocketConnection>) {
+    var first: ptr<Outgoing> = deref c.head;
+    if (first == null) {
+        return;
+    }
+    var entry: ptr<Outgoing> = first;
+    if (deref first.started) {
+        entry = deref first.next;
+        deref first.next = null;
+        deref c.tail = first;
+        deref c.queue_count = 1;
+    } else {
+        deref c.head = null;
+        deref c.tail = null;
+        deref c.queue_count = 0;
+    }
+    // bufferedAmount retains unsent application bytes after closure.
+    while (entry != null) {
+        var next: ptr<Outgoing> = deref entry.next;
+        free_outgoing(entry);
+        entry = next;
+    }
+}
+
+pub fun request_close(c: ptr<WebSocketConnection>, bytes: ptr<u8>, length: i64, discard: bool) {
+    if (!deref c.close_requested) {
+        deref c.close_requested = true;
+        deref c.sent_close_length = length;
+        if (length > 0) {
+            mem_copy(&(deref c.sent_close)[0], bytes, length);
+        }
+    }
+    if (discard) {
+        discard_unsent(c);
+    }
+    if (deref c.peer_closed) {
+        deref c.close_deadline = -1;
+    }
+}
+
+pub fun close_exchange_complete(c: ptr<WebSocketConnection>) -> bool {
+    return deref c.peer_closed && deref c.close_sent && deref c.writing_pong_length < 0;
+}
+
+pub fun wants_write(c: ptr<WebSocketConnection>) -> bool {
+    return deref c.head != null || (deref c.close_requested && !deref c.close_sent) ||
+        deref c.writing_pong_length >= 0 || (!deref c.peer_closed && deref c.pending_pong_length >= 0);
+}
+
+pub fun wants_read(c: ptr<WebSocketConnection>) -> bool {
+    if (deref c.peer_closed) {
+        return false;
+    }
+    if (!deref c.legacy_auto_pong) {
+        return true;
+    }
+    var entry: ptr<Outgoing> = deref c.head;
+    // libcurl 8.13 may send an automatic Pong through the active encoder.
+    return (!deref c.close_started || deref c.close_sent) && (entry == null || !deref entry.started);
+}
+
+fun note_write(c: ptr<WebSocketConnection>, progressed: bool) {
+    if (progressed || deref c.write_deadline < 0) {
+        deref c.write_deadline = time_now_monotonic_ns() + WEBSOCKET_WRITE_TIMEOUT_MS * 1000000;
+    }
+}
+
+fun flush_message(c: ptr<WebSocketConnection>, entry: ptr<Outgoing>) -> i32 {
+    var chunk: ptr<OutgoingChunk> = deref entry.chunk;
+    var bytes: ptr<u8> = entry as ptr<u8>;
+    var size: i64 = 0;
+    if (chunk != null) {
+        bytes = chunk_bytes(chunk) + deref entry.chunk_offset;
+        size = deref chunk.length - deref entry.chunk_offset;
+    }
+    deref entry.started = true;
+    var sent: i64 = 0;
+    var result: i32 = send_frame(deref c.easy, bytes, size, &sent, deref entry.frame_size, deref entry.flags);
+    if ((result != 0 && result != CURLE_AGAIN) || sent < 0 || sent > size) {
+        return IO_FAILURE;
+    }
+    if (sent > 0) {
+        // A no-progress retry must still be able to supply the original frame size.
+        deref entry.frame_size = 0;
+        deref entry.chunk_offset += sent;
+        deref entry.remaining -= sent;
+        deref c.buffered -= sent;
+        if (sent == size) {
+            pop_chunk(entry);
+        }
+    }
+    if (deref entry.remaining == 0 && result == 0) {
+        pop_outgoing(c);
+        if (deref c.close_requested) {
+            note_write(c, true);
+        } else {
+            deref c.write_deadline = -1;
+        }
+        return IO_PROGRESS;
+    }
+    if (deref c.close_requested || deref c.legacy_auto_pong) {
+        note_write(c, sent > 0);
+    }
+    if (sent > 0) {
+        return IO_PROGRESS;
+    }
+    return IO_BLOCKED;
+}
+
+fun flush_pong(c: ptr<WebSocketConnection>) -> i32 {
+    var offset: i64 = deref c.writing_pong_offset;
+    var remaining: i64 = deref c.writing_pong_length - offset;
+    var sent: i64 = 0;
+    var result: i32 = send_frame(deref c.easy, &(deref c.writing_pong)[0] + offset, remaining, &sent, 0, WS_PONG);
+    if ((result != 0 && result != CURLE_AGAIN) || sent < 0 || sent > remaining) {
+        return IO_FAILURE;
+    }
+    deref c.writing_pong_offset += sent;
+    var done: bool = result == 0 && sent == remaining;
+    if (done) {
+        deref c.writing_pong_length = -1;
+        deref c.data_after_pong = deref c.head != null;
+    }
+    if (deref c.close_requested) {
+        if (done && deref c.close_sent) {
+            deref c.write_deadline = -1;
+        } else {
+            note_write(c, sent > 0 || done);
+        }
+    }
+    if (sent > 0 || done) {
+        return IO_PROGRESS;
+    }
+    return IO_BLOCKED;
+}
+
+pub fun flush_connection(c: ptr<WebSocketConnection>) -> i32 {
+    var entry: ptr<Outgoing> = deref c.head;
+    if (deref c.writing_pong_length >= 0) {
+        return flush_pong(c);
+    }
+    if ((!deref c.close_requested || deref c.close_sent) && !deref c.peer_closed &&
+        deref c.pending_pong_length >= 0 && (entry == null || (!deref entry.started && !deref c.data_after_pong))) {
+        var length: i64 = deref c.pending_pong_length;
+        mem_copy(&(deref c.writing_pong)[0], &(deref c.pending_pong)[0], length);
+        deref c.writing_pong_offset = 0;
+        deref c.writing_pong_length = length;
+        deref c.pending_pong_length = -1;
+        return flush_pong(c);
+    }
+    if (entry != null) {
+        deref c.data_after_pong = false;
+        return flush_message(c, entry);
+    }
+    if (deref c.close_requested && !deref c.close_sent) {
+        deref c.close_started = true;
+        var offset: i64 = deref c.sent_close_offset;
+        var remaining: i64 = deref c.sent_close_length - offset;
+        var sent: i64 = 0;
+        var result: i32 = send_frame(deref c.easy, &(deref c.sent_close)[0] + offset, remaining, &sent, 0, WS_CLOSE);
+        if ((result != 0 && result != CURLE_AGAIN) || sent < 0 || sent > remaining) {
+            return IO_FAILURE;
+        }
+        deref c.sent_close_offset += sent;
+        if (result == 0 && sent == remaining) {
+            deref c.close_sent = true;
+            deref c.write_deadline = -1;
+            if (!deref c.peer_closed) {
+                deref c.close_deadline = time_now_monotonic_ns() + WEBSOCKET_CLOSE_TIMEOUT_MS * 1000000;
+            }
+            return IO_PROGRESS;
+        }
+        note_write(c, sent > 0);
+        if (sent > 0) {
+            return IO_PROGRESS;
+        }
+    }
+    return IO_BLOCKED;
+}
+
+fun append_message(c: ptr<WebSocketConnection>, bytes: ptr<u8>, length: i64) -> bool {
+    var needed: i64 = deref c.message_length + length;
+    if (needed > deref c.message_capacity) {
+        var capacity: i64 = READ_CHUNK;
+        while (capacity < needed) {
+            capacity *= 2;
+        }
+        var grown: ptr<u8> = mem_alloc(capacity);
+        if (grown == null) {
+            return false;
+        }
+        if (deref c.message != null) {
+            mem_copy(grown, deref c.message, deref c.message_length);
+            mem_free(deref c.message, deref c.message_capacity);
+        }
+        deref c.message = grown;
+        deref c.message_capacity = capacity;
+    }
+    if (length > 0) {
+        mem_copy(deref c.message + deref c.message_length, bytes, length);
+        deref c.message_length = needed;
+    }
+    return true;
+}
+
+pub fun receive_connection(c: ptr<WebSocketConnection>) -> i32 {
+    if (!wants_read(c)) {
+        return IO_BLOCKED;
+    }
+    var bytes: array<u8, 8192>;
+    var length: i64 = 0;
+    var flags: u32 = 0;
+    var offset: i64 = 0;
+    var left: i64 = 0;
+    var result: i32 = receive_frame(deref c.easy, &bytes[0], READ_CHUNK, &length, &flags, &offset, &left);
+    if (result == CURLE_AGAIN) {
+        return IO_BLOCKED;
+    }
+    if (result != 0 || flags == 0 || length < 0 || length > READ_CHUNK || left < 0) {
+        return IO_FAILURE;
+    }
+    if ((flags & (WS_CLOSE | WS_PING | WS_PONG)) != 0) {
+        if (offset < 0 || offset > CLOSE_PAYLOAD_BYTES || length > CLOSE_PAYLOAD_BYTES - offset ||
+            left > CLOSE_PAYLOAD_BYTES - offset - length) {
+            return IO_PROTOCOL_ERROR;
+        }
+        if ((flags & WS_PING) != 0) {
+            if (deref c.legacy_auto_pong) {
+                return IO_PROGRESS;
+            }
+            if (length > 0) {
+                mem_copy(&(deref c.received_ping)[0] + offset, &bytes[0], length);
+            }
+            if (left == 0) {
+                // RFC 6455 allows one response for the most recent pending Ping.
+                deref c.pending_pong_length = offset + length;
+                mem_copy(&(deref c.pending_pong)[0], &(deref c.received_ping)[0], offset + length);
+            }
+            return IO_PROGRESS;
+        }
+        if ((flags & WS_CLOSE) == 0) {
+            return IO_PROGRESS;
+        }
+        if (length > 0) {
+            mem_copy(&(deref c.received_close)[0] + offset, &bytes[0], length);
+        }
+        if (left == 0) {
+            deref c.received_close_length = offset + length;
+            deref c.peer_closed = true;
+            deref c.pending_pong_length = -1;
+            return IO_CLOSE;
+        }
+        return IO_PROGRESS;
+    }
+    var message_type: u32 = flags & (WS_TEXT | WS_BINARY);
+    if (message_type == 0 || (deref c.message_type != 0 && deref c.message_type != message_type)) {
+        return IO_PROTOCOL_ERROR;
+    }
+    if (length + deref c.message_length > WEBSOCKET_MESSAGE_LIMIT ||
+        left > WEBSOCKET_MESSAGE_LIMIT - length - deref c.message_length) {
+        return IO_TOO_LARGE;
+    }
+    deref c.message_type = message_type;
+    if (!append_message(c, &bytes[0], length)) {
+        return IO_FAILURE;
+    }
+    if (left == 0 && (flags & WS_CONT) == 0) {
+        return IO_MESSAGE;
+    }
+    return IO_PROGRESS;
+}
+
+pub fun detach_connection(c: ptr<WebSocketConnection>, multi: ptr<u8>) {
+    if (deref c.added) {
+        remove_handle(multi, deref c.easy);
+        deref c.added = false;
+    }
+    if (deref c.easy != null) {
+        easy_cleanup(deref c.easy);
+        deref c.easy = null;
+    }
+}
+
+pub fun dispose_connection(c: ptr<WebSocketConnection>, multi: ptr<u8>) {
+    detach_connection(c, multi);
+    if (deref c.headers != null) {
+        free_headers(deref c.headers);
+    }
+    if (deref c.offers != null) {
+        mem_free(deref c.offers, WEBSOCKET_PROTOCOL_HEADER_BYTES + 1);
+    }
+    if (deref c.message != null) {
+        mem_free(deref c.message, deref c.message_capacity);
+    }
+    while (deref c.head != null) {
+        pop_outgoing(c);
+    }
+}

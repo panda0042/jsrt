@@ -11,7 +11,7 @@ pub fun compatibility_probe() -> i32 {
     }
     var ok: bool = copy_regular("tests/npm_compat.package.json", join(root as str, "package.json") as str, 384) &&
         copy_regular("tests/npm_compat.lock.wjson", join(root as str, "jsrt.lock.wjson") as str, 384);
-    var binary: str = absolute("target/native/jsrt") as str;
+    var binary: str = absolute("target/native/fig") as str;
     var install: array<str, 5> = [binary, "install", "--project", absolute(root as str) as str, "--frozen-lockfile"];
     if (ok) {
         ok = run(&install[0], 5) == 0;
@@ -29,7 +29,7 @@ pub fun compatibility_probe() -> i32 {
 }
 
 pub fun compatibility_lock() -> i32 {
-    var binary: str = "target/native/jsrt";
+    var binary: str = "target/native/fig";
     var destination: str = "tests/npm_compat.lock.wjson";
     for (var i: i32 = 2; i < argc(); i++) {
         if (mem_eq_cstr(arg(i), "--binary") && i + 1 < argc()) {

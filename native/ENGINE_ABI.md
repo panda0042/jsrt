@@ -27,6 +27,15 @@ public stable C API, documented in
 [JSContextRefPrivate.h](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/API/JSContextRefPrivate.h).
 The build checks this export before compilation. Missing symbols fail the
 build rather than disabling rejection reporting.
+Promise branding requires the project engine's `JSRTBrandABIVersion` v1 and
+`JSRTIsPromise` exports. The probe checks the JSC object type under the VM lock;
+it never invokes `then`, constructor/species getters, or rejection handlers.
+The separate `JSRTObservePromiseRejection` export attaches an engine-owned
+reaction directly to a Promise for WebSocket authorization, with an intrinsic
+result Promise for exceptions raised by the rejection callback.
+The build rejects missing exports, and host setup checks the ABI version.
+There is no JavaScript fallback. Older project engine candidates must be rebuilt
+even when their WebKitGTK baseline is already 2.54.1.
 The rejection hook must receive a callable; passing NULL is unsafe. Wave disables
 monitoring during shutdown and lets the context own the callback until release.
 

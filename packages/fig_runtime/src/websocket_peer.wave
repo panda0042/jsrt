@@ -1,0 +1,306 @@
+// Ownership of wire buffers stays with the HTTP connection until uv_close.
+import("std::mem::alloc")::{mem_alloc, mem_alloc_zeroed, mem_free};
+import("std::mem::layout")::{size_of};
+import("std::mem::ops")::{mem_copy};
+import("std::time::clock")::{time_now_monotonic_ns};
+import("./config")::{HTTP_PIPELINE_LIMIT, WEBSOCKET_MESSAGE_LIMIT, WEBSOCKET_QUEUE_LIMIT,
+    WEBSOCKET_QUEUE_ENTRIES, WEBSOCKET_CLOSE_TIMEOUT_MS, WEBSOCKET_WRITE_TIMEOUT_MS};
+
+extern(c, "jsrt_ws_create") fun create_codec(peer: ptr<WebSocketPeer>, limit: i64) -> ptr<u8>;
+extern(c, "wslay_event_context_free") fun free_codec(codec: ptr<u8>);
+extern(c, "wslay_event_recv_once") fun receive(codec: ptr<u8>) -> i32;
+extern(c, "wslay_event_write") fun encode(codec: ptr<u8>, bytes: ptr<u8>, length: i64) -> i64;
+extern(c, "wslay_event_want_read") fun want_read(codec: ptr<u8>) -> i32;
+extern(c, "wslay_event_want_write") fun want_write(codec: ptr<u8>) -> i32;
+extern(c, "wslay_event_want_write_data") fun want_write_data(codec: ptr<u8>) -> i32;
+extern(c, "wslay_event_config_set_send_segment_size") fun set_send_segment_size(codec: ptr<u8>, length: i64);
+extern(c, "wslay_event_get_pending_data_length") fun pending_data(codec: ptr<u8>) -> i64;
+extern(c, "wslay_event_shutdown_read") fun shutdown_read(codec: ptr<u8>);
+extern(c, "wslay_event_get_close_sent") fun close_encoded(codec: ptr<u8>) -> i32;
+extern(c, "wslay_event_get_pending_msg_length") fun pending_bytes(codec: ptr<u8>) -> i64;
+extern(c, "wslay_event_get_queued_msg_count") fun queued_count(codec: ptr<u8>) -> i64;
+extern(c, "jsrt_ws_queue") fun queue_message(codec: ptr<u8>, opcode: i32, bytes: ptr<u8>, length: i64) -> i32;
+extern(c, "jsrt_ws_queue_close") fun queue_close(codec: ptr<u8>, code: i32, reason: ptr<u8>, length: i64) -> i32;
+
+pub const WS_PEER_TEXT: i32 = 1;
+pub const WS_PEER_BINARY: i32 = 2;
+pub const WS_PEER_CLOSE: i32 = 8;
+pub const WS_PEER_INTERNAL_ERROR: i32 = 1011;
+const MAX_CLOSE_REASON: i64 = 123;
+const WIRE_WRITE_BYTES: i64 = 16384;
+
+pub struct WebSocketPeer {
+    codec: ptr<u8>;
+    slot: i64;
+    owner: ptr<u8>;
+    request: ptr<u8>;
+    handler: ptr<u8>;
+    message_invoke: ptr<u8>;
+    message_error: ptr<u8>;
+    upgraded: bool;
+    inbound: ptr<u8>;
+    input_length: i64;
+    input_offset: i64;
+    parse_pending: bool;
+    eof: bool;
+    output: ptr<u8>;
+    inflight_bytes: i64;
+    message: ptr<u8>;
+    message_length: i64;
+    message_capacity: i64;
+    data_frame: bool;
+    opcode: i32;
+    fault: i32;
+    close_code: i32;
+    close_length: i64;
+    close_reason: array<u8, 123>;
+    deadline: i64;
+    close_reply_steps: i64;
+    write_deadline: i64;
+    received_close: bool;
+    sent_close: bool;
+    ended: bool;
+    failed: bool;
+    closing_requested: bool;
+    close_pending: bool;
+    local_code: i32;
+    local_length: i64;
+    local_reason: array<u8, 123>;
+}
+
+pub fun new_peer() -> ptr<WebSocketPeer> {
+    var peer: ptr<WebSocketPeer> = mem_alloc_zeroed(size_of<WebSocketPeer>() as i64) as ptr<WebSocketPeer>;
+    if (peer == null) {
+        return null;
+    }
+    deref peer.slot = -1;
+    deref peer.deadline = -1;
+    deref peer.write_deadline = -1;
+    deref peer.codec = create_codec(peer, WEBSOCKET_MESSAGE_LIMIT);
+    if (deref peer.codec == null) {
+        mem_free(peer as ptr<u8>, size_of<WebSocketPeer>() as i64);
+        return null;
+    }
+    set_send_segment_size(deref peer.codec, WIRE_WRITE_BYTES);
+    return peer;
+}
+
+fun release_input(peer: ptr<WebSocketPeer>) {
+    if (deref peer.inbound != null) {
+        mem_free(deref peer.inbound, HTTP_PIPELINE_LIMIT);
+        deref peer.inbound = null;
+    }
+    deref peer.input_length = 0;
+    deref peer.input_offset = 0;
+}
+
+pub fun free_peer(peer: ptr<WebSocketPeer>) {
+    release_input(peer);
+    if (deref peer.output != null) {
+        mem_free(deref peer.output, WIRE_WRITE_BYTES);
+    }
+    if (deref peer.message != null) {
+        mem_free(deref peer.message, deref peer.message_capacity);
+    }
+    free_codec(deref peer.codec);
+    mem_free(peer as ptr<u8>, size_of<WebSocketPeer>() as i64);
+}
+
+pub fun peer_input(peer: ptr<WebSocketPeer>, bytes: ptr<u8>, length: i64) {
+    deref peer.inbound = bytes;
+    deref peer.input_length = length;
+    deref peer.parse_pending = length > 0;
+}
+
+export(c) fun jsrt_ws_read_input(peer: ptr<WebSocketPeer>, bytes: ptr<u8>, length: i64) -> i64 {
+    var count: i64 = deref peer.input_length - deref peer.input_offset;
+    if (count > length) {
+        count = length;
+    }
+    if (count > 0) {
+        mem_copy(bytes, deref peer.inbound + deref peer.input_offset, count);
+        deref peer.input_offset += count;
+    }
+    return count;
+}
+
+export(c) fun jsrt_ws_frame_start(peer: ptr<WebSocketPeer>, opcode: i32, length: u64) -> i32 {
+    deref peer.data_frame = opcode < WS_PEER_CLOSE;
+    if (!deref peer.data_frame) {
+        return 0;
+    }
+    if (length > (WEBSOCKET_MESSAGE_LIMIT - deref peer.message_length) as u64) {
+        deref peer.fault = 1009;
+        return -1;
+    }
+    var needed: i64 = deref peer.message_length + length as i64;
+    if (needed <= deref peer.message_capacity) {
+        return 0;
+    }
+    var capacity: i64 = deref peer.message_capacity;
+    if (capacity == 0) {
+        capacity = 1024;
+    }
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    var bytes: ptr<u8> = mem_alloc(capacity);
+    if (bytes == null) {
+        deref peer.fault = WS_PEER_INTERNAL_ERROR;
+        return -1;
+    }
+    if (deref peer.message != null) {
+        mem_copy(bytes, deref peer.message, deref peer.message_length);
+        mem_free(deref peer.message, deref peer.message_capacity);
+    }
+    deref peer.message = bytes;
+    deref peer.message_capacity = capacity;
+    return 0;
+}
+
+export(c) fun jsrt_ws_frame_chunk(peer: ptr<WebSocketPeer>, bytes: ptr<u8>, length: i64) {
+    if (deref peer.data_frame && deref peer.fault == 0 && length > 0) {
+        mem_copy(deref peer.message + deref peer.message_length, bytes, length);
+        deref peer.message_length += length;
+    }
+}
+
+export(c) fun jsrt_ws_message(peer: ptr<WebSocketPeer>, opcode: i32, bytes: ptr<u8>, length: i64, code: i32) {
+    if (deref peer.fault != 0) {
+        return;
+    }
+    deref peer.opcode = opcode;
+    if (opcode == WS_PEER_CLOSE) {
+        deref peer.received_close = true;
+        deref peer.close_pending = false;
+        deref peer.close_code = code;
+        if (length > 2) {
+            deref peer.close_length = length - 2;
+            mem_copy(&(deref peer.close_reason)[0], bytes + 2, length - 2);
+        }
+    }
+}
+
+fun begin_deadline(peer: ptr<WebSocketPeer>) {
+    if (deref peer.deadline < 0) {
+        deref peer.deadline = time_now_monotonic_ns() + WEBSOCKET_CLOSE_TIMEOUT_MS * 1000000;
+    }
+}
+
+pub fun peer_buffered(peer: ptr<WebSocketPeer>) -> i64 {
+    return pending_data(deref peer.codec) + deref peer.inflight_bytes;
+}
+
+fun pending_wire_bytes(peer: ptr<WebSocketPeer>) -> i64 {
+    return pending_bytes(deref peer.codec) + deref peer.inflight_bytes;
+}
+
+pub fun peer_write_complete(peer: ptr<WebSocketPeer>) {
+    deref peer.inflight_bytes = 0;
+    deref peer.write_deadline = -1;
+    if (deref peer.sent_close && !deref peer.received_close && !deref peer.failed) {
+        begin_deadline(peer);
+    }
+}
+
+pub fun send_peer(peer: ptr<WebSocketPeer>, bytes: ptr<u8>, length: i64, opcode: i32) -> bool {
+    if (length > WEBSOCKET_QUEUE_LIMIT - pending_wire_bytes(peer) ||
+        queued_count(deref peer.codec) >= WEBSOCKET_QUEUE_ENTRIES ||
+        queue_message(deref peer.codec, opcode, bytes, length) != 0) {
+        deref peer.fault = WS_PEER_INTERNAL_ERROR;
+        begin_deadline(peer);
+        return false;
+    }
+    return true;
+}
+
+pub fun close_peer(peer: ptr<WebSocketPeer>, code: i32, reason: ptr<u8>, length: i64) {
+    if (deref peer.closing_requested || deref peer.received_close || deref peer.failed) {
+        return;
+    }
+    deref peer.closing_requested = true;
+    deref peer.close_pending = true;
+    deref peer.local_code = code;
+    deref peer.local_length = length;
+    if (length > 0 && length <= MAX_CLOSE_REASON) {
+        mem_copy(&(deref peer.local_reason)[0], reason, length);
+    }
+}
+
+pub fun receive_peer(peer: ptr<WebSocketPeer>) -> bool {
+    var codec: ptr<u8> = deref peer.codec;
+    if (!deref peer.parse_pending || !peer_can_read(peer) || deref peer.fault != 0) {
+        return false;
+    }
+    deref peer.opcode = 0;
+    if (receive(codec) != 0) {
+        deref peer.failed = true;
+        deref peer.ended = true;
+        return true;
+    }
+    // The codec can still hold bytes after reporting one completed message.
+    deref peer.parse_pending = deref peer.opcode != 0 && want_read(codec) != 0;
+    if (deref peer.input_offset == deref peer.input_length || want_read(codec) == 0) {
+        release_input(peer);
+    }
+    if (want_read(codec) == 0) {
+        deref peer.close_pending = false;
+        if (!deref peer.received_close) {
+            deref peer.failed = true;
+            begin_deadline(peer);
+        }
+        // A valid peer Close already satisfies the reply deadline. An
+        // in-progress frame drains under the independent write deadline.
+    }
+    return true;
+}
+
+pub fun peer_can_read(peer: ptr<WebSocketPeer>) -> bool {
+    return !deref peer.eof && want_read(deref peer.codec) != 0 &&
+        queued_count(deref peer.codec) < WEBSOCKET_QUEUE_ENTRIES &&
+        pending_wire_bytes(peer) <= WEBSOCKET_QUEUE_LIMIT - MAX_CLOSE_REASON;
+}
+
+pub fun peer_is_closing(peer: ptr<WebSocketPeer>) -> bool {
+    return deref peer.closing_requested || deref peer.received_close || deref peer.failed || deref peer.fault != 0;
+}
+
+pub fun peer_write(peer: ptr<WebSocketPeer>) -> i64 {
+    var codec: ptr<u8> = deref peer.codec;
+    if (deref peer.fault != 0) {
+        shutdown_read(codec);
+        queue_close(codec, deref peer.fault, null, 0);
+        deref peer.fault = 0;
+        deref peer.failed = true;
+        deref peer.close_pending = false;
+        begin_deadline(peer);
+    }
+    if (deref peer.close_pending && !deref peer.received_close && want_write_data(codec) == 0) {
+        if (queue_close(codec, deref peer.local_code, &(deref peer.local_reason)[0], deref peer.local_length) != 0) {
+            return -1;
+        }
+        deref peer.close_pending = false;
+    }
+    if (want_write(codec) == 0) {
+        return 0;
+    }
+    if (deref peer.output == null) {
+        deref peer.output = mem_alloc(WIRE_WRITE_BYTES);
+        if (deref peer.output == null) {
+            return -1;
+        }
+    }
+    var before: i64 = pending_data(codec);
+    var length: i64 = encode(codec, deref peer.output, WIRE_WRITE_BYTES);
+    if (length > 0) {
+        deref peer.inflight_bytes = before - pending_data(codec);
+        deref peer.sent_close = close_encoded(codec) != 0;
+        deref peer.write_deadline = time_now_monotonic_ns() + WEBSOCKET_WRITE_TIMEOUT_MS * 1000000;
+    }
+    return length;
+}
+
+pub fun peer_should_end(peer: ptr<WebSocketPeer>) -> bool {
+    return deref peer.ended || ((deref peer.eof || want_read(deref peer.codec) == 0) &&
+        want_write(deref peer.codec) == 0 && !deref peer.close_pending);
+}

@@ -1,5 +1,6 @@
 # Build outputs, engine sources/candidates and release archives stay local.
 /target/
+/.vex/
 
 # Documentation build outputs and local Bundler state.
 /docs/_site/

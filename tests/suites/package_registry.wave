@@ -1,7 +1,7 @@
 // Optional public npm HTTPS downloads and package compatibility fixtures.
-import("jsrt::tools::support")::{join, concat, absolute, private_directory};
-import("jsrt::tools::private_files")::{clean_private_directory};
-import("jsrt::runtime::package_io")::{Blob, read_blob, free_blob};
+import("fig_project::tools::support")::{join, concat, absolute, private_directory};
+import("fig_project::tools::private_files")::{clean_private_directory};
+import("fig_runtime::package_io")::{Blob, read_blob, free_blob};
 import("wjson")::{JsonDoc, Json, json_parse_bytes, json_ok, json_root, json_free, json_str_eq, json_len,
     json_get, JSON_STRICT};
 import("std::fs::file")::{write, remove};

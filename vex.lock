@@ -1,0 +1,29 @@
+{
+    version = 3,
+    package = [
+        {
+            name = "fig_runtime",
+            version = "0.1.0",
+            source = "path",
+            path = "packages/fig_runtime",
+            resolved = "packages/fig_runtime",
+            dependencies = ["npm_semver", "wjson"]
+        },
+        {
+            name = "npm_semver",
+            version = "0.1.0",
+            source = "path",
+            path = "../npm_semver",
+            resolved = "packages/npm_semver",
+            dependencies = []
+        },
+        {
+            name = "wjson",
+            version = "0.4.0",
+            source = "path",
+            path = "../../vendor/wjson",
+            resolved = "vendor/wjson",
+            dependencies = []
+        }
+    ]
+}

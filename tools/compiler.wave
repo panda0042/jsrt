@@ -35,13 +35,13 @@ fun compile_wave_source(compiler: str, standard: str, source: str, output: str, 
     if (flag == null) {
         return 1;
     }
-    // Suite modules cannot use parent-directory imports. Map their canonical
-    // jsrt::runtime / jsrt::tools imports to this project only for the test runner.
-    var command: array<str, 11> = [compiler, flag as str, "build", source, "--dep=wjson=vendor/wjson",
-        "--emit=obj", "-C", "relocation-model=pic", "-o", output, "--dep=jsrt=."];
-    var count: i64 = 10;
+    // Match the local Vex package graph while emitting the object for the native linker.
+    var command: array<str, 13> = [compiler, flag as str, "build", source,
+        "--dep=fig_runtime=packages/fig_runtime", "--dep=npm_semver=packages/npm_semver", "--dep=wjson=vendor/wjson",
+        "--emit=obj", "-C", "relocation-model=pic", "-o", output, "--dep=fig_project=."];
+    var count: i64 = 12;
     if (project_imports) {
-        count = 11;
+        count = 13;
     }
     return run(&command[0], count);
 }
@@ -81,9 +81,10 @@ pub fun link_with_rpath(compiler: str, object: str, args: str, adapter: str, bri
         selected = concat("-l:", library) as str;
     }
     var parent: array<u8, 8192>;
-    var command: array<str, 34> = [compiler, "-pie", object, args, adapter, selected, "-Wl,--wrap=main",
+    var command: array<str, 40> = [compiler, "-pie", object, args, adapter, selected, "-Wl,--wrap=main",
         "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack", "-pthread", "-o", output, "-Xlinker", "-rpath",
-        "-Xlinker", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+        "-Xlinker", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", ""];
     var count: i64 = 12;
     if (custom) {
         if (path_dirname_copy(&parent[0], 8192, library) < 0) {
@@ -111,6 +112,11 @@ pub fun link_with_rpath(compiler: str, object: str, args: str, adapter: str, bri
     count += 1;
     command[count] = "target/deps/libuv/libuv.a";
     count += 1;
+    var ws_objects: array<str, 5> = ["ws-abi.o", "ws-event.o", "ws-frame.o", "ws-net.o", "ws-queue.o"];
+    for (var i: i64 = 0; i < 5; i++) {
+        command[count] = join(directory, ws_objects[i]) as str;
+        count += 1;
+    }
     command[count] = "-l:libcurl.so.4";
     count += 1;
     command[count] = "-l:libcrypto.so.3";

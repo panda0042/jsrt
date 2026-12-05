@@ -11,16 +11,17 @@ extern(c, "openat") fun open_at(fd: i32, path: str, flags: i32, mode: i32) -> i3
 extern(c, "fdopendir") fun directory_open(fd: i32) -> ptr<u8>;
 extern(c, "closedir") fun directory_close(directory: ptr<u8>) -> i32;
 extern(c, "jsrt_directory_next") fun directory_next(directory: ptr<u8>, name: ptr<u8>, capacity: i64) -> i32;
-pub const PAYLOAD_COUNT: i64 = 18;
-pub const MARKER: str = "jsrt-release-v1\n";
+pub const PAYLOAD_COUNT: i64 = 19;
+pub const MARKER: str = "fig-release-v1\n";
 const DIRECTORY_FLAGS: i32 = 720896;
 const REGULAR_FLAGS: i32 = 657408;
-pub const PAYLOAD: array<str, 18> = ["bin/jsrt", "bin/jsrt-deploy", "lib/libJavaScriptCore.so.1",
+pub const PAYLOAD: array<str, 19> = ["bin/fig", "bin/fig-deploy", "lib/libJavaScriptCore.so.1",
     "LICENSE", "README.md", "runtime-info.json", "licenses/JavaScriptCore-COPYING.LIB",
     "licenses/libuv-LICENSE", "licenses/llhttp-LICENSE-MIT", "licenses/wjson-LICENSE",
     "licenses/libuv-LICENSE-extra", "engine-source/webkitgtk-2.54.1.patch",
     "engine-source/module-output.patch", "engine-source/synthetic-modules.patch",
-    "engine-source/webkitgtk-2.54.1.sha256", "checks/probe.js", "checks/probe.mjs", "engine-source/BUILD.md"];
+    "engine-source/webkitgtk-2.54.1.sha256", "checks/probe.js", "checks/probe.mjs", "engine-source/BUILD.md",
+    "licenses/wslay-COPYING"];
 const DIRECTORIES: array<str, 5> = ["bin", "lib", "licenses", "engine-source", "checks"];
 
 pub fun hex_digest(value: ptr<u8>) -> bool {

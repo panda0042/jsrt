@@ -66,6 +66,10 @@ void *jsrt_create_callable_constructor(void *, void *, void *);
 void *jsrt_create_callable_constructor_with_abi(void *, void *, void *, jsrt_constructor_version_fn,
                                                 jsrt_constructor_factory_fn);
 bool wr_is_array(void *ctx, void *value);
+bool jsrt_promise_brand_available(void);
+bool jsrt_promise_observer_available(void);
+bool wr_observe_promise_rejection(void *context, void *value, void *on_rejected);
+bool wr_is_promise(void *ctx, void *value);
 int32_t wr_typed_type(void *ctx, void *value, void **ex);
 void *wr_u8_new(void *ctx, int64_t length, void **ex);
 void *wr_u8_view(void *ctx, void *buffer, int64_t offset, int64_t length, void **ex);

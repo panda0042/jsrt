@@ -1,0 +1,6 @@
+// Parsed versions and ranges borrow their input strings. The caller keeps the strings alive.
+pub import("./version")::{Version, parse_version, compare_versions, VERSION_TEXT_LIMIT};
+pub import("./range")::{
+    Range, parse_range, matches_range, satisfies, valid_range,
+    RANGE_TEXT_LIMIT, COMPARATOR_LIMIT, GROUP_LIMIT,
+};

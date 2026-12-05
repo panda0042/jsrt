@@ -1,0 +1,406 @@
+// Hierarchical HTTP(S) URL parsing uses libcurl. JS conversion and limits stay in Wave.
+import("./config")::{URL_CAP};
+import("std::mem::cstr")::{mem_len_cstr, mem_eq_cstr};
+import("./byte_codec")::{encode_utf8, decode_bytes};
+import("./values")::{text, fail, define};
+import("std::mem::ops")::{mem_copy};
+
+// curl_url parts used below.
+const PART_URL: i32 = 0;
+// CURLU_NON_SUPPORT_SCHEME: accept schemes libcurl does not speak, such as file: and ws:.
+const PARSE_ANY_SCHEME: u32 = 8;
+const PART_PATH: i32 = 7;
+const PART_QUERY: i32 = 8;
+const PART_FRAGMENT: i32 = 9;
+extern(c, "wr_to_string") fun stringify(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8>;
+extern(c, "wr_string_value") fun string_value(ctx: ptr<u8>, value: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_string_release") fun release(value: ptr<u8>);
+extern(c, "wr_protect") fun protect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_unprotect") fun unprotect(ctx: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_undefined") fun undefined(ctx: ptr<u8>) -> ptr<u8>;
+extern(c, "curl_url") fun url_new() -> ptr<u8>;
+extern(c, "curl_url_cleanup") fun url_free(value: ptr<u8>);
+extern(c, "curl_url_get") fun url_get(value: ptr<u8>, part: i32, result: ptr<ptr<u8>>, flags: u32) -> i32;
+extern(c, "curl_url_set") fun url_set(value: ptr<u8>, part: i32, data: ptr<u8>, flags: u32) -> i32;
+extern(c, "curl_free") fun curl_free(value: ptr<u8>);
+
+// The caller has already rejected delimiters outside the authority.
+pub fun valid_http_authority(bytes: ptr<u8>, length: i64) -> bool {
+    var url: array<u8, 8192>;
+    var prefix: str = "http://";
+    var prefix_length: i64 = 7;
+    if (length <= 0 || length >= URL_CAP - prefix_length) {
+        return false;
+    }
+    mem_copy(&url[0], prefix as ptr<u8>, prefix_length);
+    mem_copy(&url[prefix_length], bytes, length);
+    url[prefix_length + length] = 0;
+    var handle: ptr<u8> = url_new();
+    if (handle == null) {
+        return false;
+    }
+    var valid: bool = url_set(handle, PART_URL, &url[0], 0) == 0;
+    url_free(handle);
+    return valid;
+}
+
+pub fun usv(ctx: ptr<u8>, value: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var source: ptr<u8> = stringify(ctx, value, ex);
+    if (source == null || deref ex != null) {
+        return undefined(ctx);
+    }
+    var js: ptr<u8> = string_value(ctx, source);
+    release(source);
+    protect(ctx, js);
+    var bytes: array<u8, 8192>;
+    var n: i64 = encode_utf8(ctx, js, &bytes[0], URL_CAP, false, ex);
+    unprotect(ctx, js);
+    if (n < 0) {
+        return undefined(ctx);
+    }
+    return decode_bytes(ctx, &bytes[0], n, 0, ex);
+}
+
+fun encoded(ctx: ptr<u8>, value: ptr<u8>, result: ptr<u8>, trim: bool, ex: ptr<ptr<u8>>) -> i64 {
+    var bytes: array<u8, 8192>;
+    var n: i64 = encode_utf8(ctx, value, &bytes[0], URL_CAP, false, ex);
+    if (n < 0) {
+        return -1;
+    }
+    var first: i64 = 0;
+    var end: i64 = n;
+    if (trim) {
+        while (first < end && bytes[first] <= 32) {
+            first += 1;
+        }
+        while (end > first && bytes[end - 1] <= 32) {
+            end -= 1;
+        }
+    }
+    var used: i64 = 0;
+    var hex: str = "0123456789ABCDEF";
+    for (var i: i64 = first; i < end; i++) {
+        var c: u8 = bytes[i];
+        if (c == 9 || c == 10 || c == 13) {
+            continue;
+        }
+        if (c == 92) {
+            fail(ctx, ex, 1, "URL backslashes are not supported");
+            return -1;
+        }
+        var escape: bool = c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 96;
+        var width: i64 = 1;
+        if (escape) {
+            width = 3;
+        }
+        if (used + width >= URL_CAP) {
+            fail(ctx, ex, 2, "URL byte limit exceeded");
+            return -1;
+        }
+        if (escape) {
+            result[used] = 37;
+            result[used + 1] = hex[c >> 4];
+            result[used + 2] = hex[c & 15];
+        } else {
+            result[used] = c;
+        }
+        used += width;
+    }
+    result[used] = 0;
+    return used;
+}
+
+// curl_url already refuses opaque-path schemes (mailto:, data:, about:) when the URL is set with
+// CURLU_NON_SUPPORT_SCHEME, so any scheme that reaches here is hierarchical. Only an empty scheme,
+// which cannot happen for a parsed URL, is rejected defensively.
+fun hierarchical_scheme(scheme: ptr<u8>) -> bool {
+    return scheme != null && mem_len_cstr(scheme as str) > 0;
+}
+
+// libcurl's whole-URL serialization is wrong for file: URLs ("file:///" comes back as "file://(nil)"
+// and "file:a/b" as "file://a/b"), so the canonical form is assembled from the parts instead. Only
+// the normal form with an empty host and an absolute path is accepted: file:///a/b. Relative forms
+// (file:a/b), remote hosts (file://host/a) and drive-letter paths are rejected with ERR_INVALID_URL.
+fun canonical_file(ctx: ptr<u8>, handle: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var path: ptr<u8> = null;
+    var query: ptr<u8> = null;
+    var fragment: ptr<u8> = null;
+    var result: ptr<u8> = undefined(ctx);
+    var assembled: array<u8, 8192>;
+    var used: i64 = 0;
+    if (url_get(handle, PART_PATH, &path, 0) != 0 || path == null || path[0] != 47) {
+        invalid_url(ctx, ex, "invalid file URL");
+    } else {
+        var scheme: str = "file://";
+        mem_copy(&assembled[0], scheme as ptr<u8>, 7);
+        used = 7;
+        var path_length: i64 = mem_len_cstr(path as str);
+        if (path_length >= URL_CAP - 16) {
+            fail(ctx, ex, 2, "URL byte limit exceeded");
+        } else {
+            mem_copy(&assembled[used], path, path_length);
+            used += path_length;
+            if (url_get(handle, PART_QUERY, &query, 0) == 0 && query != null) {
+                var query_length: i64 = mem_len_cstr(query as str);
+                if (used + query_length + 2 >= URL_CAP) {
+                    fail(ctx, ex, 2, "URL byte limit exceeded");
+                } else {
+                    assembled[used] = 63;
+                    mem_copy(&assembled[used + 1], query, query_length);
+                    used += query_length + 1;
+                }
+            }
+            if (deref ex == null && url_get(handle, PART_FRAGMENT, &fragment, 0) == 0 && fragment != null) {
+                var fragment_length: i64 = mem_len_cstr(fragment as str);
+                if (used + fragment_length + 2 >= URL_CAP) {
+                    fail(ctx, ex, 2, "URL byte limit exceeded");
+                } else {
+                    assembled[used] = 35;
+                    mem_copy(&assembled[used + 1], fragment, fragment_length);
+                    used += fragment_length + 1;
+                }
+            }
+            if (deref ex == null) {
+                assembled[used] = 0;
+                result = text(ctx, &assembled[0] as str);
+            }
+        }
+    }
+    if (path != null) {
+        curl_free(path);
+    }
+    if (query != null) {
+        curl_free(query);
+    }
+    if (fragment != null) {
+        curl_free(fragment);
+    }
+    return result;
+}
+
+fun canonical(ctx: ptr<u8>, handle: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var scheme: ptr<u8> = null;
+    var host: ptr<u8> = null;
+    var whole: ptr<u8> = null;
+    var result: ptr<u8> = undefined(ctx);
+    var scheme_status: i32 = url_get(handle, 1, &scheme, 0);
+    var host_status: i32 = 1;
+    if (scheme_status == 0) {
+        host_status = url_get(handle, 5, &host, 4096);
+    }
+    var has_host: bool = host_status == 0;
+    var is_file: bool = scheme_status == 0 && mem_eq_cstr(scheme as str, "file");
+    if (scheme_status != 0) {
+        invalid_url(ctx, ex, "invalid URL");
+    } else if (!hierarchical_scheme(scheme)) {
+        // curl cannot parse opaque-path schemes such as mailto: and data:, so they stay unsupported.
+        invalid_url(ctx, ex, "URL scheme is not supported");
+    } else if (!has_host && !is_file) {
+        invalid_url(ctx, ex, "invalid URL hostname");
+    } else if (!has_host) {
+        result = canonical_file(ctx, handle, ex);
+    } else {
+        var lower: array<u8, 8192>;
+        var n: i64 = mem_len_cstr(host as str);
+        if (n >= URL_CAP) {
+            fail(ctx, ex, 2, "URL hostname too long");
+        } else {
+            for (var i: i64 = 0; i < n; i++) {
+                var c: u8 = host[i];
+                if (c >= 65 && c <= 90) {
+                    c += 32;
+                }
+                lower[i] = c;
+            }
+            lower[n] = 0;
+            if (url_set(handle, 5, &lower[0], 0) != 0 || url_get(handle, 0, &whole, 16386) != 0) {
+                invalid_url(ctx, ex, "invalid URL");
+            } else if (mem_len_cstr(whole as str) >= URL_CAP) {
+                fail(ctx, ex, 2, "URL byte limit exceeded");
+            } else {
+                result = text(ctx, whole as str);
+            }
+        }
+    }
+    if (scheme != null) {
+        curl_free(scheme);
+    }
+    if (host != null) {
+        curl_free(host);
+    }
+    if (whole != null) {
+        curl_free(whole);
+    }
+    return result;
+}
+
+
+// Parsing failures carry Node's code so callers can match on it.
+fun invalid_url(ctx: ptr<u8>, ex: ptr<ptr<u8>>, message: str) {
+    fail(ctx, ex, 1, message);
+    if (deref ex != null) {
+        var ignored: ptr<u8> = null;
+        define(ctx, deref ex, "code", text(ctx, "ERR_INVALID_URL"), &ignored, false);
+    }
+}
+
+fun lower_ascii(c: u8) -> u8 {
+    if (c >= 65 && c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+// curl lowercases percent-escapes in a part that is set on its own (a full parse keeps them). The
+// URL standard keeps the spelling it was given, so the part curl stored is swapped back for the
+// bytes we passed in, provided the two differ only in letter case.
+fun restore_part_case(ctx: ptr<u8>, handle: ptr<u8>, part: i32, wanted: ptr<u8>, href: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    if (part != PART_PATH && part != PART_QUERY && part != PART_FRAGMENT) {
+        return href;
+    }
+    var stored: ptr<u8> = null;
+    if (url_get(handle, part, &stored, 0) != 0 || stored == null) {
+        return href;
+    }
+    var length: i64 = mem_len_cstr(stored as str);
+    var same_letters: bool = length == mem_len_cstr(wanted as str);
+    for (var i: i64 = 0; same_letters && i < length; i++) {
+        same_letters = lower_ascii(stored[i]) == lower_ascii(wanted[i]);
+    }
+    var whole: array<u8, 8192>;
+    var total: i64 = -1;
+    if (same_letters) {
+        total = encode_utf8(ctx, href, &whole[0], URL_CAP, false, ex);
+    }
+    var result: ptr<u8> = href;
+    if (total > 0 && deref ex == null) {
+        // The part lies after "://host" for the path, after '?' for the query and after '#' for the fragment.
+        var marker: u8 = 47;
+        if (part == PART_QUERY) {
+            marker = 63;
+        } else if (part == PART_FRAGMENT) {
+            marker = 35;
+        }
+        var start: i64 = 0;
+        if (part == PART_PATH) {
+            while (start + 2 < total && !(whole[start] == 58 && whole[start + 1] == 47 && whole[start + 2] == 47)) {
+                start += 1;
+            }
+            start += 3;
+        }
+        while (start < total && whole[start] != marker) {
+            start += 1;
+        }
+        if (part != PART_PATH) {
+            start += 1;
+        }
+        var matches: bool = start + length <= total;
+        for (var i: i64 = 0; matches && i < length; i++) {
+            matches = whole[start + i] == stored[i];
+        }
+        if (matches) {
+            mem_copy(&whole[start], wanted, length);
+            whole[total] = 0;
+            result = text(ctx, &whole[0] as str);
+        }
+    }
+    curl_free(stored);
+    return result;
+}
+pub fun parse_url(ctx: ptr<u8>, value: ptr<u8>, base: ptr<u8>, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var bytes: array<u8, 8192>;
+    var input_length: i64 = encoded(ctx, value, &bytes[0], true, ex);
+    if (input_length < 0) {
+        return undefined(ctx);
+    }
+    var handle: ptr<u8> = url_new();
+    if (handle == null) {
+        fail(ctx, ex, 2, "cannot allocate URL parser");
+        return undefined(ctx);
+    }
+    var ok: bool = true;
+    if (base != null) {
+        var previous: array<u8, 8192>;
+        if (encoded(ctx, base, &previous[0], true, ex) < 0 || url_set(handle, PART_URL, &previous[0], PARSE_ANY_SCHEME) != 0) {
+            ok = false;
+        }
+    }
+    if (deref ex != null) {
+        url_free(handle);
+        return undefined(ctx);
+    }
+    if (!ok || url_set(handle, PART_URL, &bytes[0], PARSE_ANY_SCHEME) != 0) {
+        invalid_url(ctx, ex, "invalid URL or base URL");
+    } else if (base != null && input_length == 0) {
+        // An empty reference resolves to the base without its fragment.
+        url_set(handle, PART_FRAGMENT, null, 0);
+    }
+    var result: ptr<u8> = undefined(ctx);
+    if (deref ex == null) {
+        result = canonical(ctx, handle, ex);
+    }
+    url_free(handle);
+    return result;
+}
+
+pub fun url_part(ctx: ptr<u8>, href: ptr<u8>, part: i32, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var bytes: array<u8, 8192>;
+    if (encode_utf8(ctx, href, &bytes[0], URL_CAP, false, ex) < 0) {
+        return undefined(ctx);
+    }
+    var handle: ptr<u8> = url_new();
+    if (handle == null) {
+        fail(ctx, ex, 2, "cannot allocate URL parser");
+        return undefined(ctx);
+    }
+    var data: ptr<u8> = null;
+    var result: ptr<u8> = text(ctx, "");
+    if (url_set(handle, PART_URL, &bytes[0], PARSE_ANY_SCHEME) != 0) {
+        fail(ctx, ex, 1, "invalid URL");
+    } else {
+        var status: i32 = url_get(handle, part, &data, 4098);
+        if (status == 0) {
+            result = text(ctx, data as str);
+        } else if (status != 11 && status != 12 && status != 14 && status != 15 && status != 16 && status != 17) {
+            fail(ctx, ex, 0, "URL component unavailable");
+        }
+    }
+    if (data != null) {
+        curl_free(data);
+    }
+    url_free(handle);
+    return result;
+}
+
+pub fun change_url(ctx: ptr<u8>, href: ptr<u8>, part: i32, value: ptr<u8>, remove: bool, ex: ptr<ptr<u8>>) -> ptr<u8> {
+    var bytes: array<u8, 8192>;
+    var next: array<u8, 8192>;
+    if (encode_utf8(ctx, href, &bytes[0], URL_CAP, false, ex) < 0 || encoded(ctx, value, &next[0], false,
+        ex) < 0) {
+        return undefined(ctx);
+    }
+    var handle: ptr<u8> = url_new();
+    if (handle == null) {
+        fail(ctx, ex, 2, "cannot allocate URL parser");
+        return undefined(ctx);
+    }
+    var data: ptr<u8> = &next[0];
+    if (remove) {
+        data = null;
+    }
+    if (url_set(handle, PART_URL, &bytes[0], PARSE_ANY_SCHEME) != 0 || url_set(handle, part, data, 0) != 0) {
+        invalid_url(ctx, ex, "invalid URL component");
+    }
+    var result: ptr<u8> = undefined(ctx);
+    if (deref ex == null) {
+        result = canonical(ctx, handle, ex);
+    }
+    if (deref ex == null && !remove) {
+        protect(ctx, result);
+        var restored: ptr<u8> = restore_part_case(ctx, handle, part, &next[0], result, ex);
+        unprotect(ctx, result);
+        result = restored;
+    }
+    url_free(handle);
+    return result;
+}

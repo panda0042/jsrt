@@ -1,8 +1,8 @@
-# Contributing to jsrt
+# Contributing to Fig
 
 Send issues and pull requests to [potatosl/jsrt](https://github.com/potatosl/jsrt).
 For bug reports, include a minimal reproducer, your operating system, and the
-output of `jsrt --version` and `jsrt --info` when available.
+output of `fig --version` and `fig --info` when available.
 
 ## Development setup
 
@@ -11,55 +11,75 @@ your work:
 
 | Task | Requirements |
 | --- | --- |
-| Wave source checks | `wavec` and its matching `std` library |
+| Wave source checks | `wavec`, its matching `std` library, and Vex |
 | Native build | C11 and C++20 compilers, CMake, Make, libcurl >= 8.13.0 with TLS and asynchronous DNS, OpenSSL 3, and libarchive development files |
 | JavaScriptCore build | Ninja, curl, tar, patch, sha256sum, Ruby 3, and ICU development files |
 | Integration tests | Go for the HTTPS test peer; network access for TCP/TLS and public npm checks |
 | Optional diagnostics | Valgrind for Worker lifecycle checks; actionlint for workflow validation |
 
-libuv, llhttp, and wjson are included in `vendor/`.
+libuv, llhttp, wjson, and wslay are included in `vendor/`.
 
 The build tools use `wavec`, `cc`, and `c++` from `PATH`. Override them with
 `JSRT_WAVEC`, `CC`, and `CXX`. Set `JSRT_STD_ROOT` if the matching standard library
 is not in the `std` directory beside `wavec`; set `JSRT_GO` to select a Go compiler.
 
-**The public repository currently omits `test.wave` and `tests/`.** The standard
-build, test, and release commands require these sources, including for the initial
-build check. A full runtime build therefore requires a working tree containing
-the test suite. Source checks and documentation work can use the public checkout.
+The repository includes `test.wave` and `tests/`, which are required by
+`./bootstrap.sh build`, `test`, and `release`. Vex can build a development
+executable from a source tree that omits the regression suite.
 
 ## Source checks
 
-Run these commands from the repository root:
+Run from the repository root.
 
 ```sh
-wavec check runtime/main.wave --dep=wjson=vendor/wjson
-wavec check build.wave
+export VEX_WAVEC=./tools/vex-wavec
+vex fetch --locked
+vex check --locked --offline
 ```
 
-If the compiler cannot locate its standard library, pass
-`--std-root=/path/to/wave/std` to `wavec`.
+The compiler profile uses the matching `std` beside `wavec` by default.
+Set `JSRT_STD_ROOT` when your standard library lives elsewhere. The
+bootstrap accepts the same variable.
+
+The checked toolchain is `wavec 0.2.1-pre-beta`, its matching standard library,
+and `vex 0.0.2-beta`.
 
 ## Building and testing
 
-jsrt uses a patched JavaScriptCore based on WebKitGTK 2.54.1. Build it with:
+Fig uses a patched JavaScriptCore based on WebKitGTK 2.54.1. Build the engine
+with the following command.
 
 ```sh
 ./bootstrap.sh engine-build
 ```
 
 The command verifies the upstream archive, applies the project patches, and
-prints a `Candidate engine:` path. Set `JSRT_JSC_LIBRARY` to that path, then build
-and run the regression suite in a working tree containing the test sources:
+prints a `Candidate engine:` path. Set `JSRT_JSC_LIBRARY` to that path to build a
+Vex development executable.
+
+```sh
+export JSRT_JSC_LIBRARY=/path/to/libJavaScriptCore.so
+export VEX_WAVEC=./tools/vex-wavec
+vex build --locked --offline
+./target/vex/fig --info
+```
+
+Vex resolves the locked Wave packages and emits the Wave object. The repository
+compiler profile sends the Linux x86-64 linker step to the Wave build tool for
+JSC, libuv, llhttp, and the other native adapters. The final link requires that
+compiler profile.
+
+To build and run the complete regression suite in a checkout containing the
+test sources, use the native build workflow.
 
 ```sh
 export JSRT_JSC_LIBRARY=/path/to/libJavaScriptCore.so
 ./bootstrap.sh build --require-tcp --probe-worker-termination
 ./bootstrap.sh test --require-tcp --probe-worker-termination
-./target/native/jsrt --info
+./target/native/fig --info
 ```
 
-The build publishes `target/native/jsrt` only after validation succeeds.
+The build publishes `target/native/fig` only after validation succeeds.
 `--require-tcp` makes unavailable live socket checks fail rather than skip.
 `--probe-worker-termination` also runs the isolated Worker termination diagnostic.
 
@@ -77,13 +97,20 @@ See [engine source and patches](docs/engine-source.md) for engine details and
 
 | Directory | Purpose |
 | --- | --- |
-| `runtime/` | Wave host APIs, module loading, event loop, and resource management |
+| `src/main.wave` | Executable flow from CLI input to session status |
+| `packages/fig_runtime/` | Wave host APIs, module loading, event loop, and resource management |
+| `packages/npm_semver/` | Version parsing and range matching used by the installer |
 | `tools/` | Build, validation, and deployment tools |
 | `native/` | JavaScriptCore and native library ABI adapters and engine patches |
 | `vendor/` | Third-party sources with their upstream notices and licenses |
 
 See [Architecture](docs/architecture.md) for module boundaries. Use the existing
 code style and [`.clang-format`](.clang-format) for C and C++ changes.
+
+The root `vex.ws` declares `fig_runtime`. Its manifest declares `npm_semver` and
+the vendored `wjson`. Keep new dependencies in the manifest of the package that
+imports them and regenerate `vex.lock` with `vex fetch`. For native builds, keep
+the dependency mappings in `tools/compiler.wave` in sync with the locked graph.
 
 ## Documentation
 

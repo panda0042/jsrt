@@ -1,0 +1,151 @@
+// CLI parsing only borrows argv strings; the session owns script storage.
+import("std::mem::cstr")::{mem_eq_cstr};
+import("./output")::{write_text};
+import("./engine")::{write_version, write_info};
+import("./package_install")::{run_install};
+import("./package_cache_cli")::{run_cache_cli};
+
+extern(c, "jsrt_argc") fun jsrt_argc() -> i32;
+extern(c, "jsrt_argv") fun jsrt_argv(index: i32) -> str;
+
+pub const CLI_RUN_SCRIPT: i32 = -1;
+pub const CLI_RUN_TESTS: i32 = -2;
+pub const CLI_RUN_REPL: i32 = -3;
+
+pub struct LaunchOptions {
+    memory_bytes: i64;
+    source_index: i32;
+    path: str;
+    eval_mode: bool;
+    check_only: bool;
+}
+
+fun help() {
+    write_text(1, "Fig — JavaScript runtime on Wave\n\nRun JavaScript\n");
+    write_text(1, "  fig [--] <file.js> [--] [args...]       Run a file (also: fig run <file.js>)\n");
+    write_text(1, "  fig -e <script> [--] [args...]         Evaluate a script\n");
+    write_text(1, "  fig repl                              Open an interactive JavaScript session\n");
+    write_text(1, "  fig --check <file.js>                  Check syntax without running the file\n");
+    write_text(1, "  fig test [--] <file.js>...             Run tests in separate processes\n");
+    write_text(1, "\nManage packages\n");
+    write_text(1, "  fig install [--project <directory>] [--offline] [--frozen-lockfile]\n");
+    write_text(1, "    Additional flags: --include-dev, --replace, --update\n");
+    write_text(1, "  fig cache prune [--project <directory>] [--max-mb <0..256>] [--max-entries <0..1024>]\n");
+    write_text(1, "\nInspect Fig\n  fig --version\n  fig --info\n  fig -h, --help\n");
+    write_text(1, "\nExample: fig run server.js -- 8787\n");
+    write_text(1, "Prefix a script command with --memory-limit-mb <1..1048576> to limit process address space in MiB.\n");
+    write_text(1, "JavaScriptCore's virtual memory reservations count toward that limit.\n");
+}
+
+pub fun write_repl_help() {
+    write_text(1, "Usage: fig repl\nEnter one line of JavaScript at a time. Variables persist in the session.\n");
+    write_text(1, "  .help   Show this help\n  .exit   End the session (Ctrl+D also works at an empty prompt)\n");
+}
+
+// A nonnegative result is the exit status of a standalone command.
+pub fun run_cli_command() -> i32 {
+    var count: i32 = jsrt_argc();
+    if (count == 1) {
+        help();
+        return 0;
+    }
+    var command: str = jsrt_argv(1);
+    if (mem_eq_cstr(command, "--help") || mem_eq_cstr(command, "-h")) {
+        help();
+        return 0;
+    }
+    if (mem_eq_cstr(command, "repl")) {
+        if (count == 2) {
+            return CLI_RUN_REPL;
+        }
+        if (count == 3 && (mem_eq_cstr(jsrt_argv(2), "--help") || mem_eq_cstr(jsrt_argv(2), "-h"))) {
+            write_repl_help();
+            return 0;
+        }
+        write_text(2, "fig: repl takes no arguments. Use 'fig repl --help'.\n");
+        return 2;
+    }
+    if (mem_eq_cstr(command, "install")) {
+        return run_install();
+    }
+    if (mem_eq_cstr(command, "cache")) {
+        return run_cache_cli();
+    }
+    if (mem_eq_cstr(command, "test")) {
+        return CLI_RUN_TESTS;
+    }
+    if (mem_eq_cstr(command, "--info")) {
+        if (count != 2) {
+            write_text(2, "fig: --info takes no arguments. Use 'fig --help'.\n");
+            return 2;
+        }
+        return write_info();
+    }
+    if (mem_eq_cstr(command, "--version")) {
+        write_version();
+        return 0;
+    }
+    return CLI_RUN_SCRIPT;
+}
+
+pub fun parse_launch(options: ptr<LaunchOptions>) -> bool {
+    var base: i32 = 1;
+    deref options.memory_bytes = 0;
+    if (mem_eq_cstr(jsrt_argv(base), "--memory-limit-mb")) {
+        if (jsrt_argc() < 4) {
+            write_text(2, "fig: expected --memory-limit-mb <MiB> <script>. Use 'fig --help'.\n");
+            return false;
+        }
+        var value: str = jsrt_argv(2);
+        var number: i64 = 0;
+        var i: i64 = 0;
+        while (value[i] != 0) {
+            if (value[i] < 48 || value[i] > 57 || number > 1048576) {
+                write_text(2, "fig: invalid memory limit. Enter an integer from 1 to 1048576 MiB.\n");
+                return false;
+            }
+            number = number * 10 + (value[i] as i64) - 48;
+            i += 1;
+        }
+        if (i == 0 || number < 1 || number > 1048576) {
+            write_text(2, "fig: invalid memory limit. Enter an integer from 1 to 1048576 MiB.\n");
+            return false;
+        }
+        deref options.memory_bytes = number * 1048576;
+        base = 3;
+    }
+    var command: str = jsrt_argv(base);
+    deref options.eval_mode = mem_eq_cstr(command, "-e");
+    deref options.check_only = mem_eq_cstr(command, "--check");
+    var run_command: bool = mem_eq_cstr(command, "run");
+    var end_options: bool = mem_eq_cstr(command, "--");
+    deref options.source_index = base;
+    if (deref options.eval_mode || deref options.check_only || run_command || end_options) {
+        deref options.source_index = base + 1;
+    } else if (command[0] == 45 && command[1] != 0) {
+        write_text(2, "fig: unknown option '");
+        write_text(2, command);
+        write_text(2, "'. Use 'fig --help', or 'fig -- <file>' for a filename starting with '-'.\n");
+        return false;
+    }
+    if ((run_command || deref options.check_only) && jsrt_argc() > deref options.source_index &&
+        mem_eq_cstr(jsrt_argv(deref options.source_index), "--")) {
+        deref options.source_index += 1;
+    }
+    if (jsrt_argc() <= deref options.source_index) {
+        if (deref options.eval_mode) {
+            write_text(2, "fig: expected JavaScript after -e. Usage: fig -e <script> [--] [args...]\n");
+        } else if (deref options.check_only) {
+            write_text(2, "fig: expected one script file. Usage: fig --check <file.js>\n");
+        } else {
+            write_text(2, "fig: expected one script file. Usage: fig run <file.js> [--] [args...]\n");
+        }
+        return false;
+    }
+    if (deref options.check_only && jsrt_argc() != deref options.source_index + 1) {
+        write_text(2, "fig: --check expected one script file and takes no script arguments. Usage: fig --check <file.js>\n");
+        return false;
+    }
+    deref options.path = jsrt_argv(deref options.source_index);
+    return true;
+}

@@ -24,7 +24,10 @@ static int on_headers(llhttp_t *p) {
     return jsrt_http_headers(p->data, p->upgrade, p->http_major, p->http_minor);
 }
 static int on_complete(llhttp_t *p) {
-    return jsrt_http_complete(p->data) ? HPE_USER : HPE_PAUSED;
+    if (jsrt_http_complete(p->data)) {
+        return HPE_USER;
+    }
+    return p->upgrade ? HPE_OK : HPE_PAUSED;
 }
 int64_t jsrt_http_parser_size(void) {
     return sizeof(llhttp_t);
@@ -47,6 +50,9 @@ void jsrt_http_parser_init(llhttp_t *p, llhttp_settings_t *s, void *data) {
 }
 int32_t jsrt_http_paused_code(void) {
     return HPE_PAUSED;
+}
+int32_t jsrt_http_upgrade_code(void) {
+    return HPE_PAUSED_UPGRADE;
 }
 #define STRINGIFY_INNER(n) #n
 #define STRINGIFY(n) STRINGIFY_INNER(n)

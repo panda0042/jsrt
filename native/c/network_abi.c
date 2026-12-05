@@ -111,6 +111,14 @@ extern Value jsrt_http_stream_destroy(const void *, void *, void *, size_t, cons
 extern Value jsrt_http_stream_read(const void *, void *, void *, size_t, const Value *, Value *);
 extern Value jsrt_http_write(const void *, void *, void *, size_t, const Value *, Value *);
 extern Value jsrt_http_close_all(const void *, void *, void *, size_t, const Value *, Value *);
+extern Value jsrt_http_websocket(const void *, void *, void *, size_t, const Value *, Value *);
+extern Value jsrt_http_websocket_authorize(const void *, void *, void *, size_t, const Value *,
+                                           Value *);
+extern Value jsrt_http_websocket_authorize_rejected(const void *, void *, void *, size_t,
+                                                    const Value *, Value *);
+extern Value jsrt_http_websocket_call(const void *, void *, void *, size_t, const Value *, Value *);
+extern Value jsrt_http_websocket_rejected(const void *, void *, void *, size_t, const Value *,
+                                          Value *);
 extern Value jsrt_http_get_header(const void *, void *, void *, size_t, const Value *, Value *);
 extern Value jsrt_http_has_header(const void *, void *, void *, size_t, const Value *, Value *);
 extern Value jsrt_http_get_headers(const void *, void *, void *, size_t, const Value *, Value *);
@@ -185,6 +193,16 @@ Callback jsrt_http_callback(int32_t kind) {
         return jsrt_query_escape;
     case 27:
         return jsrt_query_unescape;
+    case 28:
+        return jsrt_http_websocket;
+    case 29:
+        return jsrt_http_websocket_authorize;
+    case 30:
+        return jsrt_http_websocket_authorize_rejected;
+    case 31:
+        return jsrt_http_websocket_call;
+    case 32:
+        return jsrt_http_websocket_rejected;
     default:
         return NULL;
     }

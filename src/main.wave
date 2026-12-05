@@ -1,0 +1,30 @@
+// Handle standalone commands, then open a JavaScript session.
+import("fig_runtime")::{
+    LaunchOptions, CLI_RUN_REPL, CLI_RUN_TESTS, run_cli_command, parse_launch,
+    require_supported_engine, apply_memory_limit, run_test_files, run_repl, execute,
+};
+
+fun main() -> i32 {
+    var command_status: i32 = run_cli_command();
+    if (command_status >= 0) {
+        return command_status;
+    }
+    if (command_status == CLI_RUN_TESTS) {
+        return run_test_files();
+    }
+    if (!require_supported_engine()) {
+        return 70;
+    }
+    if (command_status == CLI_RUN_REPL) {
+        return run_repl();
+    }
+    var options: LaunchOptions;
+    if (!parse_launch(&options)) {
+        return 2;
+    }
+    if (!apply_memory_limit(options.memory_bytes)) {
+        return 1;
+    }
+    var session_status: i32 = execute(options);
+    return session_status;
+}

@@ -1,6 +1,6 @@
 # Node-API subset
 
-jsrt provides a synchronous Node-API v1 subset on JavaScriptCore. Wave owns
+fig provides a synchronous Node-API v1 subset on JavaScriptCore. Wave owns
 module resolution, library loading policy, caching, resource limits, and teardown.
 The C++ adapter connects handles and callbacks through the JSC C API.
 
@@ -27,7 +27,7 @@ The exact declarations are in [jsrt_node_api.h](include/jsrt_node_api.h).
 It is a partial header rather than the complete Node.js SDK. Add-ons built with
 the official SDK must use `NAPI_VERSION=1` and restrict themselves to these calls.
 The [Node.js API documentation](https://nodejs.org/api/n-api.html) describes the
-upstream interface; it is not a list of APIs supported by jsrt.
+upstream interface; it is not a list of APIs supported by Fig.
 
 ## Unsupported functionality
 

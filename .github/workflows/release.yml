@@ -47,7 +47,7 @@ jobs:
         run: ./bootstrap.sh sign-release --archive "$JSRT_ARCHIVE" --key "$JSRT_RELEASE_SIGNING_KEY_PATH" --output "$JSRT_ARCHIVE.signatures"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: jsrt-linux-x86_64
+          name: fig-linux-x86_64
           path: target/upload/
           if-no-files-found: error
           retention-days: 14
@@ -69,7 +69,7 @@ jobs:
         run: rm -rf target/upload
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: jsrt-linux-x86_64
+          name: fig-linux-x86_64
           path: target/upload
       - name: Check actual distribution libraries and deployment
         shell: bash
@@ -84,7 +84,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: jsrt-linux-x86_64
+          name: fig-linux-x86_64
           path: release
       - name: Install distribution runtime libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4t64 libarchive13t64 libicu78 libstdc++6 libssl3t64 ca-certificates
@@ -100,5 +100,5 @@ jobs:
       - name: Check deployment on an independent VM kernel
         working-directory: release
         run: |
-          chmod u+x jsrt-linux-x86_64/bin/jsrt jsrt-linux-x86_64/bin/jsrt-deploy
-          jsrt-linux-x86_64/bin/jsrt-deploy check --bundle "$PWD/jsrt-linux-x86_64"
+          chmod u+x fig-linux-x86_64/bin/fig fig-linux-x86_64/bin/fig-deploy
+          fig-linux-x86_64/bin/fig-deploy check --bundle "$PWD/fig-linux-x86_64"

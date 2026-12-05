@@ -342,6 +342,45 @@ extern "C" JS_EXPORT bool JSRTIsProxy(void *context, void *value) {
     return candidate.isCell() && candidate.inherits<ProxyObject>();
 }
 
+extern "C" JS_EXPORT uint32_t JSRTBrandABIVersion() {
+    return 1;
+}
+
+extern "C" JS_EXPORT bool JSRTIsPromise(void *context, void *value) {
+    auto *global = toJS(static_cast<JSContextRef>(context));
+    JSLockHolder lock(global->vm());
+    JSValue candidate = toJS(global, static_cast<JSValueRef>(value));
+    // Do not invoke then/species or mark a rejected promise as handled.
+    return candidate.isCell() && candidate.inherits<JSPromise>();
+}
+
+JSC_DEFINE_HOST_FUNCTION(ignoreObservedPromiseValue, (JSGlobalObject *, CallFrame *)) {
+    return JSValue::encode(jsUndefined());
+}
+
+extern "C" JS_EXPORT bool JSRTObservePromiseRejection(void *context, void *value,
+                                                      void *on_rejected) {
+    if (!context || !value || !on_rejected) {
+        return false;
+    }
+    auto *global = toJS(static_cast<JSContextRef>(context));
+    auto &vm = global->vm();
+    JSLockHolder lock(vm);
+    auto *promise = dynamicDowncast<JSPromise>(toJS(global, static_cast<JSValueRef>(value)));
+    JSValue rejected = toJS(global, static_cast<JSValueRef>(on_rejected));
+    if (!promise || !rejected.isCallable()) {
+        return false;
+    }
+    // Bypass SpeciesConstructor. An intrinsic result promise preserves the
+    // engine's unhandled-rejection behavior if the rejection callback throws.
+    auto *ignored =
+        JSFunction::create(vm, global, 0, "ignoreObservedPromiseValue"_s,
+                           ignoreObservedPromiseValue, ImplementationVisibility::Private);
+    auto *result = JSPromise::create(vm, global->promiseStructure());
+    promise->performPromiseThenExported(vm, global, ignored, rejected, result);
+    return true;
+}
+
 // A JSCallbackConstructor alone is not callable and reports typeof "object".
 // Public class constructors must be callable (and throw in Wave without new).
 extern "C" JS_EXPORT void *JSRTMakeConstructor(void *context, void *call, void *construct) {

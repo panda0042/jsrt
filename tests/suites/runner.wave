@@ -1,15 +1,15 @@
 // Test selection and ordered execution; child fixture modes precede host setup.
-import("jsrt::tools::support")::{argc, arg, private_directory, cleanup};
-import("jsrt::runtime::config")::{engine_supported};
+import("fig_project::tools::support")::{argc, arg, private_directory, cleanup};
+import("fig_runtime::config")::{engine_supported};
 import("std::mem::alloc")::{mem_alloc};
 import("std::mem::cstr")::{mem_len_cstr, mem_eq_cstr};
 import("std::sys::fs")::{Stat, stat};
-import("jsrt::runtime::worker_run")::{worker_runtime_link};
+import("fig_runtime::worker_run")::{worker_runtime_link};
 import("./contexts")::{context_isolation_tests, full_host_isolation_tests, host_stability_tests};
 import("./deployment")::{release_signature_tests};
 import("./engine")::{core_tests, info_tests, json_tests, native_addon_tests, worker_tests};
 import("./files_process")::{async_directory_tests, async_tests, child_process_tests, file_tests, system_tests};
-import("./harness")::{check, contains, expect, TestState, test_state};
+import("./harness")::{check, contains, expect, test, TestState, test_state};
 import("./modules")::{esm_interop_tests, esm_tests, module_tests, test_command_tests};
 import("./network_client")::{client_tests, extended_network_tests};
 import("./network_server")::{http_tests};
@@ -23,6 +23,37 @@ import("./web_streams")::{binary_io_tests, buffer_tests, crypto_tests, event_tes
 extern(c, "jsrt_test_explicit_termination") fun test_explicit_termination() -> i32;
 extern(c, "wr_engine_name") fun wr_engine_name() -> str;
 
+fun cli_tests() {
+    var suite: ptr<TestState> = test_state();
+    var command: array<str, 3> = [(deref suite.binary) as str, "--help", ""];
+    expect("help", &command[0], 2, null, -1, 0, "");
+    check("help lists the REPL", contains(deref suite.output, deref suite.output_count, "fig repl"));
+    command[1] = "run";
+    expect("missing script argument", &command[0], 2, "" as ptr<u8>, 0, 2, "expected one script");
+    command[1] = "-e";
+    expect("missing eval source reports usage", &command[0], 2, "" as ptr<u8>, 0, 2, "expected JavaScript after -e");
+    command[1] = "--unknown-fig-option";
+    expect("unknown option reports the option name", &command[0], 2, "" as ptr<u8>, 0, 2,
+        "unknown option '--unknown-fig-option'");
+    command[1] = "repl";
+    command[2] = "--help";
+    expect("REPL help works without consuming input", &command[0], 3, null, -1, 0, "");
+    check("REPL help explains exit", contains(deref suite.output, deref suite.output_count, ".exit"));
+    command[2] = "unexpected";
+    expect("REPL rejects extra arguments", &command[0], 3, "" as ptr<u8>, 0, 2, "repl takes no arguments");
+
+    test("REPL shares state, displays results and recovers after line errors",
+        "const c=require('child_process').spawn(process.execPath,['repl'],{stdio:'pipe'});c.stdout.on('data',x=>process.stdout.write(x));c.stderr.on('data',x=>process.stderr.write(x));c.on('close',code=>{process.exitCode=code});c.stdin.end(\"const count = 40;\\r\\nthrow new Error('repl test error');\\ncount + 2;\\nrequire('path').join('안녕','fig')\");",
+        "42\n'안녕/fig'\n", 0, "repl test error");
+    test("REPL rejects malformed UTF-8 and NUL lines without evaluating their prefixes",
+        "const c=require('child_process').spawn(process.execPath,['repl'],{stdio:'pipe'});c.stdout.on('data',x=>process.stdout.write(x));c.stderr.on('data',x=>process.stderr.write(x));c.on('close',code=>{process.exitCode=code});c.stdin.end(Buffer.from([49,255,10,50,0,10,51,10]));",
+        "3\n", 0, "cannot decode input as UTF-8");
+    check("REPL explains an embedded NUL", contains(deref suite.errors, deref suite.error_count, "contains a NUL byte"));
+    test("REPL dispatches a timer and accepts .exit while an interval is active",
+        "const c=require('child_process').spawn(process.execPath,['repl'],{stdio:'pipe'});let out='';c.stdout.on('data',x=>{out+=x.toString();if(out.includes('timer ready'))c.stdin.end('.exit\\nconsole.log(\\\"after exit\\\");\\n')});c.stderr.on('data',x=>process.stderr.write(x));c.on('close',code=>{console.log(out.includes('timer ready'),out.includes('after exit'));process.exitCode=code});c.stdin.write(\"setInterval(() => {}, 60000); void setTimeout(() => console.log('timer ready'), 10);\\n\");",
+        "true false\n", 0, "");
+}
+
 pub fun run_tests() -> i32 {
     var suite: ptr<TestState> = test_state();
     worker_runtime_link();
@@ -35,7 +66,7 @@ pub fun run_tests() -> i32 {
     if (argc() == 4 && mem_eq_cstr(arg(1), "--transaction-fixture")) {
         return transaction_fixture(arg(2), arg(3));
     }
-    deref suite.binary = "target/native/jsrt" as ptr<u8>;
+    deref suite.binary = "target/native/fig" as ptr<u8>;
     var supplied_binary: bool = false;
     var npm_only: bool = false;
     for (var i: i32 = 1; i < argc(); i++) {
@@ -114,10 +145,7 @@ pub fun run_tests() -> i32 {
     http_tests();
     extended_network_tests();
     file_tests();
-    var help: array<str, 2> = [(deref suite.binary) as str, "--help"];
-    expect("help", &help[0], 2, null, -1, 0, "");
-    help[1] = "run";
-    expect("missing script argument", &help[0], 2, "" as ptr<u8>, 0, 2, "expected one script");
+    cli_tests();
     check("owned test output directory removed", cleanup((deref suite.directory) as str));
     println("{} tests, {} failures, {} skipped network suites", (deref suite.total), (deref suite.failures), (deref suite.skipped));
     if ((deref suite.failures) != 0) {

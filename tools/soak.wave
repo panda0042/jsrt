@@ -86,7 +86,7 @@ fun entries(path: str) -> i64 {
 }
 
 pub fun run_soak() -> i32 {
-    var binary: str = "target/native/jsrt";
+    var binary: str = "target/native/fig";
     var duration: i64 = 600;
     var report: str = "";
     for (var i: i32 = 2; i < argc(); i++) {

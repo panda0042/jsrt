@@ -5,7 +5,7 @@ nav_order: 3
 
 # Install a Linux release bundle
 
-A jsrt release bundle contains the runtime, deployment tool, and a matching
+A Fig release bundle contains the runtime, deployment tool, and a matching
 JavaScriptCore library. Installation targets Linux x86_64 and does not require
 the Wave compiler.
 
@@ -24,20 +24,23 @@ The contributor guide describes the signing and verification commands.
 From the extracted bundle directory, run:
 
 ```sh
-./bin/jsrt-deploy verify --bundle "$PWD"
-./bin/jsrt-deploy install --bundle "$PWD" --prefix "$HOME/jsrt"
-"$HOME/jsrt/bin/jsrt" --info
+./bin/fig-deploy verify --bundle "$PWD"
+./bin/fig-deploy install --bundle "$PWD" --prefix "$HOME/fig"
+"$HOME/fig/bin/fig" --info
 ```
 
 The prefix's parent directory must already exist. `verify` checks the bundle's
 fixed file list and checksums. `install` also checks that the runtime and its
 required libraries execute on the host before activating the installation.
 
-Add the installed `bin` directory to your shell's `PATH` to use `jsrt` directly:
+Add the installed `bin` directory to your shell's `PATH` to use `fig` directly:
 
 ```sh
-export PATH="$HOME/jsrt/bin:$PATH"
+export PATH="$HOME/fig/bin:$PATH"
 ```
+
+Install Fig bundles into a fresh prefix such as `$HOME/fig`. Existing
+`jsrt-deploy` installations use the layout of their original bundles.
 
 ## Update, roll back, or uninstall
 
@@ -46,9 +49,9 @@ a complete release generation and switches `current`; the previous generation
 remains available through `previous`.
 
 ```sh
-"$HOME/jsrt/bin/jsrt-deploy" rollback --prefix "$HOME/jsrt"
-"$HOME/jsrt/bin/jsrt-deploy" recover --prefix "$HOME/jsrt"
-"$HOME/jsrt/bin/jsrt-deploy" uninstall --prefix "$HOME/jsrt"
+"$HOME/fig/bin/fig-deploy" rollback --prefix "$HOME/fig"
+"$HOME/fig/bin/fig-deploy" recover --prefix "$HOME/fig"
+"$HOME/fig/bin/fig-deploy" uninstall --prefix "$HOME/fig"
 ```
 
 The tool verifies management markers, ownership, file types, and checksums before
@@ -70,7 +73,7 @@ The bundle includes JavaScriptCore in `lib/` and uses a relative
 - `/usr/bin/sha256sum` for the deployment tool
 
 Consult `runtime-info.json` for the bundle's library versions and use
-`jsrt --info` to inspect the installed runtime. Bundles are dynamically linked;
+`fig --info` to inspect the installed runtime. Bundles are dynamically linked;
 they are not portable to every Linux distribution. A build against ICU 78, for
 example, needs a compatible ICU 78 installation.
 
@@ -80,8 +83,35 @@ The deployment tool can verify a bundle and exercise installation, reinstallatio
 runtime execution, and removal in a temporary prefix:
 
 ```sh
-./bin/jsrt-deploy check --bundle "$PWD"
+./bin/fig-deploy check --bundle "$PWD"
 ```
 
 For source builds, release creation, and signing, see
 [CONTRIBUTING.md](https://github.com/potatosl/jsrt/blob/main/CONTRIBUTING.md).
+
+## Wslay license
+
+```text
+The MIT License
+
+Copyright (c) 2011, 2012, 2015 Tatsuhiro Tsujikawa
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```

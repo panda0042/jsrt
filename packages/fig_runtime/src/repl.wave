@@ -1,0 +1,202 @@
+// Evaluate terminal input in one host context until .exit or EOF.
+import("std::io::fd")::{io_close, io_read};
+import("std::mem::alloc")::{mem_alloc, mem_free};
+import("std::mem::cstr")::{mem_eq_cstr};
+import("./cli")::{write_repl_help};
+import("./config")::{SOURCE_LIMIT};
+import("./errors")::{report_exception};
+import("./event_loop")::{wait_for_input};
+import("./format")::{inspect_to_value};
+import("./host")::{install_host, shutdown_host};
+import("./output")::{print_value, write_text};
+import("./session")::{run_exit_listeners};
+import("./system")::{REPL_SOURCE_INDEX, open_process_stdin, system_exit_status};
+import("./timers")::{unhandled_rejection_failed};
+import("./worker_run")::{worker_runtime_link};
+
+extern(c, "isatty") fun isatty(fd: i32) -> i32;
+extern(c, "wr_context_create") fun wr_context_create(global_class: ptr<u8>) -> ptr<u8>;
+extern(c, "wr_context_release") fun wr_context_release(context: ptr<u8>);
+extern(c, "wr_string_utf8") fun wr_string_utf8(text: str) -> ptr<u8>;
+extern(c, "wr_string_length") fun wr_string_length(text: ptr<u8>) -> i64;
+extern(c, "wr_string_release") fun wr_string_release(text: ptr<u8>);
+extern(c, "wr_evaluate") fun wr_evaluate(context: ptr<u8>, source: ptr<u8>, this_object: ptr<u8>, url: ptr<u8>,
+    line: i32, exception: ptr<ptr<u8>>) -> ptr<u8>;
+extern(c, "wr_is_undefined") fun wr_is_undefined(context: ptr<u8>, value: ptr<u8>) -> bool;
+extern(c, "wr_protect") fun wr_protect(context: ptr<u8>, value: ptr<u8>);
+extern(c, "wr_unprotect") fun wr_unprotect(context: ptr<u8>, value: ptr<u8>);
+
+const REPL_SOURCE: str = "<repl>";
+const REPL_PROMPT: str = "fig> ";
+const INPUT_CHUNK_BYTES: i64 = 4096;
+const INPUT_BUFFER_BYTES: i64 = SOURCE_LIMIT + 1 + INPUT_CHUNK_BYTES;
+const INPUT_WOULD_BLOCK: i64 = -11;
+
+struct InputLine {
+    bytes: ptr<u8>;
+    length: i64;
+    too_long: bool;
+    contains_nul: bool;
+}
+
+fun display_result(context: ptr<u8>, value: ptr<u8>, exception: ptr<ptr<u8>>) {
+    if (value == null || wr_is_undefined(context, value)) {
+        return;
+    }
+    wr_protect(context, value);
+    var args: array<ptr<u8>, 1> = [value];
+    var text: ptr<u8> = inspect_to_value(context, 1, &args[0], exception);
+    if (text != null && print_value(context, text, 1, exception)) {
+        write_text(1, "\n");
+    } else if (deref exception == null) {
+        write_text(2, "fig repl: cannot display the result\n");
+    }
+    wr_unprotect(context, value);
+}
+
+fun evaluate_line(context: ptr<u8>, url: ptr<u8>, line: ptr<InputLine>) -> bool {
+    if (deref line.too_long) {
+        write_text(2, "fig repl: input line exceeds 4 MiB\n");
+        return true;
+    }
+    if (deref line.contains_nul) {
+        write_text(2, "fig repl: input contains a NUL byte\n");
+        return true;
+    }
+    var length: i64 = deref line.length;
+    var bytes: ptr<u8> = deref line.bytes;
+    if (length > 0 && bytes[length - 1] == 13) {
+        length -= 1;
+    }
+    if (length == 0) {
+        return true;
+    }
+    bytes[length] = 0;
+    if (mem_eq_cstr(bytes as str, ".exit")) {
+        return false;
+    }
+    if (mem_eq_cstr(bytes as str, ".help")) {
+        write_repl_help();
+        return true;
+    }
+    var source: ptr<u8> = wr_string_utf8(bytes as str);
+    // JSC can return an empty string for malformed UTF-8. This line has nonempty input.
+    if (source == null || wr_string_length(source) == 0) {
+        if (source != null) {
+            wr_string_release(source);
+        }
+        write_text(2, "fig repl: cannot decode input as UTF-8\n");
+        return true;
+    }
+    var exception: ptr<u8> = null;
+    var value: ptr<u8> = wr_evaluate(context, source, null, url, 1, &exception);
+    wr_string_release(source);
+    if (exception == null) {
+        display_result(context, value, &exception);
+    }
+    if (exception != null) {
+        report_exception(context, exception, REPL_SOURCE);
+    }
+    return true;
+}
+
+fun read_lines(context: ptr<u8>, url: ptr<u8>, fd: i32, buffer: ptr<u8>, exception: ptr<ptr<u8>>) -> bool {
+    var interactive: bool = isatty(fd) == 1;
+    if (interactive) {
+        write_text(1, "Fig JavaScript REPL. Type .help for commands.\n");
+        write_text(1, REPL_PROMPT);
+    }
+    var line: InputLine = InputLine { bytes: buffer, length: 0, too_long: false, contains_nul: false };
+    var chunk: ptr<u8> = buffer + SOURCE_LIMIT + 1;
+    while (wait_for_input(context, fd, exception)) {
+        var count: i64 = io_read(fd as i64, chunk, INPUT_CHUNK_BYTES);
+        if (count == INPUT_WOULD_BLOCK) {
+            continue;
+        }
+        if (count < 0) {
+            write_text(2, "fig repl: cannot read standard input\n");
+            return false;
+        }
+        if (count == 0) {
+            evaluate_line(context, url, &line);
+            if (interactive) {
+                write_text(1, "\n");
+            }
+            return true;
+        }
+        for (var i: i64 = 0; i < count; i++) {
+            var octet: u8 = chunk[i];
+            if (octet == 10) {
+                if (!evaluate_line(context, url, &line)) {
+                    return true;
+                }
+                line.length = 0;
+                line.too_long = false;
+                line.contains_nul = false;
+                if (interactive) {
+                    write_text(1, REPL_PROMPT);
+                }
+            } else if (line.length == SOURCE_LIMIT) {
+                // Discard through the next newline so the tail is never executed separately.
+                line.too_long = true;
+            } else {
+                buffer[line.length] = octet;
+                line.length += 1;
+                line.contains_nul = line.contains_nul || octet == 0;
+            }
+        }
+    }
+    if (deref exception == null) {
+        write_text(2, "fig repl: event loop could not wait for input\n");
+    }
+    return false;
+}
+
+pub fun run_repl() -> i32 {
+    var fd: i64 = open_process_stdin();
+    if (fd < 0) {
+        write_text(2, "fig repl: cannot open standard input\n");
+        return 1;
+    }
+    var buffer: ptr<u8> = mem_alloc(INPUT_BUFFER_BYTES);
+    if (buffer == null) {
+        io_close(fd);
+        write_text(2, "fig repl: cannot allocate input buffer\n");
+        return 1;
+    }
+    worker_runtime_link();
+    var context: ptr<u8> = wr_context_create(null);
+    if (context == null) {
+        mem_free(buffer, INPUT_BUFFER_BYTES);
+        io_close(fd);
+        write_text(2, "fig repl: cannot create JavaScript engine context\n");
+        return 1;
+    }
+    var url: ptr<u8> = wr_string_utf8(REPL_SOURCE);
+    var status: i32 = 1;
+    var exception: ptr<u8> = null;
+    if (url == null) {
+        write_text(2, "fig repl: cannot create source label\n");
+    } else if (install_host(context, REPL_SOURCE_INDEX, true, REPL_SOURCE, &exception)) {
+        if (read_lines(context, url, fd as i32, buffer, &exception)) {
+            status = run_exit_listeners(context, system_exit_status(context), &exception);
+        }
+    }
+    if (exception != null) {
+        if (unhandled_rejection_failed(context, exception)) {
+            write_text(2, "Unhandled Promise rejection: ");
+        }
+        report_exception(context, exception, REPL_SOURCE);
+    }
+    if (shutdown_host(context)) {
+        wr_context_release(context);
+    } else {
+        status = 1;
+    }
+    if (url != null) {
+        wr_string_release(url);
+    }
+    mem_free(buffer, INPUT_BUFFER_BYTES);
+    io_close(fd);
+    return status;
+}

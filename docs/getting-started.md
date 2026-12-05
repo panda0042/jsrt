@@ -5,33 +5,50 @@ nav_order: 2
 
 # Getting started
 
-jsrt currently targets Linux x86_64. There are no public release bundles yet.
+Fig currently targets Linux x86_64. There are no public release bundles yet.
 If a maintainer has supplied a bundle, follow [Installation](distribution.md).
 Building from source is covered in the
 [contributor guide](https://github.com/potatosl/jsrt/blob/main/CONTRIBUTING.md);
-the standard build currently requires test sources omitted from the public tree.
+use the Vex development build for a checkout that omits the test sources.
 
 ## Run JavaScript
 
 Save this as `hello.js`:
 
 ```js
-console.log('Hello from jsrt');
+console.log('Hello from Fig');
 ```
 
 Run the file, or evaluate a short expression directly:
 
 ```sh
-jsrt hello.js
-jsrt -e "console.log(1 + 1)"
+fig hello.js
+fig -e "console.log(1 + 1)"
 ```
 
-`jsrt run hello.js` is an alternative form of the file command. Arguments after
+`fig run hello.js` is an alternative form of the file command. Arguments after
 the file name are passed to the script; `--` can separate script arguments:
 
 ```sh
-jsrt hello.js -- first second
+fig hello.js -- first second
 ```
+
+## Try JavaScript interactively
+
+```text
+$ fig repl
+fig> const port = 8787;
+fig> port + 1
+8788
+```
+
+Each line runs in the same JavaScript session. Fig displays expression results
+and keeps the prompt available after a syntax error or an exception from that
+line. Timers and I/O callbacks can run while Fig waits for input.
+
+Use `.help` for commands and `.exit` or Ctrl+D at an empty prompt to end the
+session. Fig reads one line at a time and reserves `process.stdin` for the prompt.
+You can also pipe lines into `fig repl` to evaluate them without prompts.
 
 ## Modules
 
@@ -53,24 +70,25 @@ restrictions. Install project dependencies with [the package installer](packages
 
 | Command | Purpose |
 | --- | --- |
-| `jsrt app.js [--] [args...]` | Execute a file |
-| `jsrt run app.js [--] [args...]` | Execute a file using the explicit subcommand |
-| `jsrt -e '<script>' [--] [args...]` | Evaluate a script |
-| `jsrt --check app.js` | Check syntax without executing the module body |
-| `jsrt test [--] <file.js>...` | Run explicit files sequentially in separate processes |
-| `jsrt --version` | Print the runtime version |
-| `jsrt --info` | Print engine, native-library, ABI, and compiled-limit information |
-| `jsrt --help` | Print command help |
+| `fig app.js [--] [args...]` | Execute a file |
+| `fig run app.js [--] [args...]` | Execute a file using the explicit subcommand |
+| `fig -e '<script>' [--] [args...]` | Evaluate a script |
+| `fig repl` | Evaluate JavaScript line by line in one session |
+| `fig --check app.js` | Check syntax without executing the module body |
+| `fig test [--] <file.js>...` | Run explicit files sequentially in separate processes |
+| `fig --version` | Print the runtime version |
+| `fig --info` | Print engine, native-library, ABI, and compiled-limit information |
+| `fig --help` | Print command help |
 
-The `test` subcommand runs files you supply; it is separate from the runtime's
-own regression suite. There is no interactive REPL.
+The `test` subcommand runs files you supply. The runtime's regression suite
+runs through the Wave build tool.
 
 ## Memory limits
 
 The optional prefix `--memory-limit-mb` sets the process address-space soft limit:
 
 ```sh
-jsrt --memory-limit-mb 4096 app.js
+fig --memory-limit-mb 4096 app.js
 ```
 
 This limit includes JavaScriptCore's virtual address reservations. It is not an

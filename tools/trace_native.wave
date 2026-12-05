@@ -21,7 +21,7 @@ pub fun worker_leaks() -> i32 {
         "/usr/bin/valgrind", "--leak-check=full", "--show-leak-kinds=definite", "--undef-value-errors=no",
         concat("--log-file=", report) as str, "--error-exitcode=99", "--num-callers=20",
         "--errors-for-leak-kinds=definite", "--suppressions=tests/jsc-valgrind.supp",
-        "target/native/jsrt", "tests/worker_churn.js", count];
+        "target/native/fig", "tests/worker_churn.js", count];
     println("Isolated JSC interpreter/Valgrind diagnostic; normal builds keep JIT enabled");
     var result: i32 = run(&command[0], 16);
     var bytes: array<u8, 65536>;

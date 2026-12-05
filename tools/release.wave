@@ -61,7 +61,7 @@ fun x86_64_elf(path: str) -> bool {
 
 fun compile_deployer(compiler: str, cc: str, standard: str, directory: str) -> ptr<u8> {
     var object: str = join(directory, "deploy.o") as str;
-    var binary: ptr<u8> = join(directory, "jsrt-deploy");
+    var binary: ptr<u8> = join(directory, "fig-deploy");
     if (compile_wave(compiler, standard, "tools/deploy.wave", object) != 0) {
         return null;
     }
@@ -91,12 +91,12 @@ fun deployment_tests(bundle: str, root: str) -> bool {
         !copy_payload(bundle, moved) || !copy_payload(bundle, alternate)) {
         return false;
     }
-    var deploy: str = join(moved, "bin/jsrt-deploy") as str;
+    var deploy: str = join(moved, "bin/fig-deploy") as str;
     var verify: array<str, 4> = [deploy, "verify", "--bundle", moved];
     if (!check("verify moved artifact", &verify[0], 4, 0)) {
         return false;
     }
-    var readelf: array<str, 3> = ["/usr/bin/readelf", "-d", join(moved, "bin/jsrt") as str];
+    var readelf: array<str, 3> = ["/usr/bin/readelf", "-d", join(moved, "bin/fig") as str];
     var dynamic: str = join(root, "dynamic") as str;
     if (!capture(&readelf[0], 3, dynamic)) {
         return false;
@@ -112,7 +112,7 @@ fun deployment_tests(bundle: str, root: str) -> bool {
     if (env_getcwd(&cwd[0], 8192) < 0 || chdir("/") < 0) {
         return false;
     }
-    var clean: array<str, 5> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", join(moved, "bin/jsrt") as str,
+    var clean: array<str, 5> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", join(moved, "bin/fig") as str,
         join(moved, "checks/probe.js") as str];
     var ok: bool = check("CJS ESM Worker files crypto and UTF8 outside checkout with clean environment", &clean[0], 5, 0);
     ok = chdir(&cwd[0] as str) == 0 && ok;
@@ -148,7 +148,7 @@ fun deployment_tests(bundle: str, root: str) -> bool {
         !same_target(prefix, concat("releases/", first as str) as str)) {
         return false;
     }
-    var probe: array<str, 2> = [join(prefix, "bin/jsrt") as str, join(prefix, "current/checks/probe.js") as str];
+    var probe: array<str, 2> = [join(prefix, "bin/fig") as str, join(prefix, "current/checks/probe.js") as str];
     if (!check("installed entry point executes after rollback", &probe[0], 2, 0)) {
         return false;
     }
@@ -241,7 +241,7 @@ fun deployment_tests(bundle: str, root: str) -> bool {
 
 fun assemble(compiler: str, cc: str, standard: str, library: str, directory: str, tests: str,
     root: str) -> ptr<u8> {
-    var bundle: str = join(root, "jsrt-linux-x86_64") as str;
+    var bundle: str = join(root, "fig-linux-x86_64") as str;
     if (mkdir(bundle, 493) < 0 || !payload_directories(bundle) || !x86_64_elf(library)) {
         println("Release currently requires a Linux x86_64 module-enabled libJavaScriptCore.so.1");
         return null;
@@ -250,12 +250,12 @@ fun assemble(compiler: str, cc: str, standard: str, library: str, directory: str
     if (deploy == null) {
         return null;
     }
-    var sources: array<str, 18> = ["", deploy as str, library, "LICENSE", "docs/distribution.md", "",
+    var sources: array<str, 19> = ["", deploy as str, library, "LICENSE", "docs/distribution.md", "",
         "target/engine-source/webkitgtk-2.54.1/Source/JavaScriptCore/COPYING.LIB",
         "vendor/libuv/LICENSE", "vendor/llhttp/LICENSE-MIT", "vendor/wjson/LICENSE", "vendor/libuv/LICENSE-extra",
         "native/engine/webkitgtk-2.54.1.patch", "native/engine/module-output.patch",
         "native/engine/synthetic-modules.patch", "native/engine/webkitgtk-2.54.1.sha256",
-        "tests/release_probe.js", "tests/release_probe.mjs", "docs/engine-source.md"];
+        "tests/release_probe.js", "tests/release_probe.mjs", "docs/engine-source.md", "vendor/wslay/COPYING"];
     for (var i: i64 = 1; i < PAYLOAD_COUNT; i++) {
         if (i == 5) {
             continue;
@@ -269,7 +269,7 @@ fun assemble(compiler: str, cc: str, standard: str, library: str, directory: str
             return null;
         }
     }
-    var binary: str = join(bundle, "bin/jsrt") as str;
+    var binary: str = join(bundle, "bin/fig") as str;
     if (link_with_rpath(cc, join(directory, "runtime.o") as str, join(directory, "args.o") as str,
         join(directory, "engine.o") as str, join(directory, "bridge.o") as str, library, binary,
         directory, false, "$ORIGIN/../lib") != 0 || !x86_64_elf(binary)) {
@@ -301,10 +301,10 @@ fun publish(bundle: str, root: str) -> bool {
     if (distribution < 0) {
         return false;
     }
-    var name: str = concat(concat("jsrt-linux-x86_64-", hash as str) as str, ".tar.gz") as str;
+    var name: str = concat(concat("fig-linux-x86_64-", hash as str) as str, ".tar.gz") as str;
     var archive: str = join(root, name) as str;
     var tar: array<str, 11> = ["/usr/bin/tar", "--sort=name", "--mtime=@0", "--owner=0",
-        "--group=0", "--numeric-owner", "-czf", archive, "-C", root, "jsrt-linux-x86_64"];
+        "--group=0", "--numeric-owner", "-czf", archive, "-C", root, "fig-linux-x86_64"];
     var ok: bool = run(&tar[0], 11) == 0 && sync_file(archive);
     var archive_hash: ptr<u8> = null;
     if (ok) {

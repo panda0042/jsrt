@@ -1,0 +1,7 @@
+// Entry points used by the Fig executable.
+pub import("./cli")::{LaunchOptions, CLI_RUN_REPL, CLI_RUN_TESTS, run_cli_command, parse_launch};
+pub import("./engine")::{require_supported_engine};
+pub import("./resources")::{apply_memory_limit};
+pub import("./test_cli")::{run_test_files};
+pub import("./session")::{execute};
+pub import("./repl")::{run_repl};

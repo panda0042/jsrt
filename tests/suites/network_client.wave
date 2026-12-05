@@ -1,10 +1,10 @@
 // HTTP client, cancellation, upload and transport policy regressions.
-import("jsrt::tools::support")::{join, concat, spawn, wait, absolute};
-import("jsrt::runtime::http_response_bytes")::{HttpOutput, encode_head, encode_frame};
-import("jsrt::runtime::client_transfer")::{Client, receive_body, receive_header, supply_upload};
-import("jsrt::runtime::network_deadlines")::{connection_deadline};
+import("fig_project::tools::support")::{join, concat, spawn, wait, absolute};
+import("fig_runtime::http_response_bytes")::{HttpOutput, encode_head, encode_frame};
+import("fig_runtime::client_transfer")::{Client, receive_body, receive_header, supply_upload};
+import("fig_runtime::network_deadlines")::{connection_deadline};
 import("std::mem::layout")::{size_of};
-import("std::fs::file")::{create, remove};
+import("std::fs::file")::{create, remove, fs_read_all};
 import("std::io::fd")::{io_close};
 import("std::mem::alloc")::{mem_alloc, mem_free};
 import("std::mem::ops")::{mem_eq, mem_zero};
@@ -19,11 +19,14 @@ import("std::time::sleep")::{time_sleep_ms};
 import("std::process::core")::{proc_kill};
 import("./harness")::{async_case, check, contains, expect, expect_within, LONG_COMMAND_TIMEOUT_MS, test, TestState, test_state};
 import("./network_server")::{body_case, http_dispatch_tests};
-import("jsrt::tools::compiler")::{compile_tls_peer};
+import("fig_project::tools::compiler")::{compile_tls_peer};
 
 pub fun client_tests() {
     var suite: ptr<TestState> = test_state();
     http_dispatch_tests();
+    test("WebSocket validates URLs, protocol tokens and receiver brands without I/O",
+        "const a=require('assert'); a.throws(()=>WebSocket('ws://localhost'),TypeError); for(const url of ['relative','ftp://localhost','ws://u:p@localhost/','ws://localhost/#'])a.throws(()=>new WebSocket(url),e=>e.name==='SyntaxError'); for(const p of ['', 'has space', ['x','x']])a.throws(()=>new WebSocket('ws://localhost',p),e=>e.name==='SyntaxError'); for(let i=0;i<20;i++)a.throws(()=>new WebSocket('bad')); a.throws(()=>WebSocket.prototype.send.call({},'x'),TypeError); a.strictEqual(WebSocket.OPEN,WebSocket.prototype.OPEN); a.strictEqual(new CloseEvent('close',{code:3000}).code,3000); a.strictEqual(new MessageEvent('message',{data:7}).data,7); console.log('WebSocket API validated');",
+        "WebSocket API validated\n", 0, "");
     test("path join accepts a single path at the documented byte boundary", "const p=require('path');for(const n of [8189,8190,8191])console.log(p.join('a'.repeat(n)).length);try{p.join('a'.repeat(8191),'b')}catch(e){console.log(e instanceof RangeError)}",
         "8189\n8190\n8191\ntrue\n", 0, "");
     test("finished option getter exceptions preserve identity without listener registration", "const s=require('stream'),r=new s.Readable(),reason=Error('options');for(const name of ['readable','writable','signal']){const o={get [name](){throw reason}};try{s.finished(r,o,()=>{})}catch(e){console.log(e===reason,r.listenerCount('end'),r.listenerCount('error'))}}",
@@ -332,9 +335,10 @@ pub fun extended_network_tests() {
     var err_path: str = join((deref suite.directory) as str, "tls-err") as str;
     var out_fd: i64 = create(out_path);
     var err_fd: i64 = create(err_path);
-    var server: array<str, 7> = [absolute(tls_peer) as str, "--listen", endpoint, "--cert", cert,
-        "--key", key];
-    var pid: i64 = spawn(&server[0], 7, out_fd, err_fd);
+    var ws_port_file: str = join((deref suite.directory) as str, "websocket-port") as str;
+    var server: array<str, 9> = [absolute(tls_peer) as str, "--listen", endpoint, "--cert", cert,
+        "--key", key, "--ws-port-file", ws_port_file];
+    var pid: i64 = spawn(&server[0], 9, out_fd, err_fd);
     io_close(out_fd);
     io_close(err_fd);
     var ready: bool = false;
@@ -361,6 +365,18 @@ pub fun extended_network_tests() {
         expected = "TLS integration passed\n";
         expect_within("real HTTPS trust hostname uploads cancellation header failures and redirect integration",
             &request[0], 4, expected as ptr<u8>, mem_len_cstr(expected), 0, "", LONG_COMMAND_TIMEOUT_MS);
+        var ws_port: array<u8, 8>;
+        var n: i64 = fs_read_all(ws_port_file, &ws_port[0], 7);
+        check("independent plain WebSocket peer published its port", n > 0 && n <= 7);
+        if (n > 0 && n <= 7) {
+            ws_port[n] = 0;
+            var trust: str = concat("SSL_CERT_FILE=", cert) as str;
+            var ws: array<str, 6> = ["/usr/bin/env", trust, (deref suite.binary) as str,
+                "tests/websocket_client.js", &ws_port[0] as str, port];
+            expected = "WebSocket integration passed\n";
+            expect_within("real WebSocket ws and wss frames, events, close, validation and slot reuse",
+                &ws[0], 6, expected as ptr<u8>, mem_len_cstr(expected), 0, "", LONG_COMMAND_TIMEOUT_MS);
+        }
     }
     if (pid >= 0) {
         proc_kill(pid, 15);
@@ -370,5 +386,6 @@ pub fun extended_network_tests() {
     remove(key);
     remove(out_path);
     remove(err_path);
+    remove(ws_port_file);
     remove(tls_peer);
 }

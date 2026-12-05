@@ -1,0 +1,549 @@
+// Independent masked wire peer for Fig's server. The JS fixture runs on JSC.
+import("fig_project::tools::support")::{join, spawn, wait};
+import("fig_runtime::config")::{HTTP_PIPELINE_LIMIT, WEBSOCKET_MESSAGE_LIMIT};
+import("fig_runtime::websocket_peer")::{WebSocketPeer, new_peer, free_peer, peer_input, receive_peer,
+    peer_write, peer_write_complete, peer_should_end, peer_buffered, close_peer, send_peer, WS_PEER_BINARY};
+import("std::mem::alloc")::{mem_alloc, mem_alloc_zeroed, mem_free};
+import("std::fs::file")::{create, fs_read_all, remove};
+import("std::io::fd")::{io_close};
+import("std::mem::cstr")::{mem_len_cstr};
+import("std::mem::ops")::{mem_copy, mem_eq};
+import("std::net::address")::{socket_addr_v4_loopback};
+import("std::net::poll")::{net_wait_connected, net_wait_readable, net_wait_writable};
+import("std::net::socket_base")::{net_socket_tcp_v4, net_connect_socket_v4, net_send_once, net_recv_once, net_close};
+import("std::net::socketopt")::{net_set_nonblock};
+import("std::time::clock")::{time_now_monotonic_ns};
+import("std::time::sleep")::{time_sleep_ms};
+import("./harness")::{check, contains, expect, TestState, test_state};
+
+const HEAD: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+const IO_TIMEOUT: i32 = 2500;
+
+fun connect_peer(port: u16) -> i64 {
+    var fd: i64 = net_socket_tcp_v4();
+    if (fd < 0) {
+        return -1;
+    }
+    if (net_set_nonblock(fd, 1) < 0) {
+        net_close(fd);
+        return -1;
+    }
+    var status: i64 = net_connect_socket_v4(fd, socket_addr_v4_loopback(port));
+    if ((status != 0 && status != -115 && status != -11) || net_wait_connected(fd, IO_TIMEOUT) <= 0) {
+        net_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+fun send_wire(fd: i64, bytes: ptr<u8>, count: i64) -> bool {
+    var sent: i64 = 0;
+    while (sent < count && net_wait_writable(fd, IO_TIMEOUT) > 0) {
+        var n: i64 = net_send_once(fd, bytes + sent, count - sent, 0);
+        if (n == -4 || n == -11) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        sent += n;
+    }
+    return sent == count;
+}
+
+fun receive_wire(fd: i64, bytes: ptr<u8>, header_only: bool) -> i64 {
+    var count: i64 = 0;
+    while (count < 65536 && net_wait_readable(fd, IO_TIMEOUT) > 0) {
+        var n: i64 = net_recv_once(fd, bytes + count, 65536 - count, 0);
+        if (n == -4 || n == -11) {
+            continue;
+        }
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            return count;
+        }
+        count += n;
+        if (header_only && contains(bytes, count, "\r\n\r\n")) {
+            return count;
+        }
+    }
+    return -1;
+}
+
+fun exchange(port: u16, head: str, frames: ptr<u8>, frame_length: i64, output: ptr<u8>) -> i64 {
+    var fd: i64 = connect_peer(port);
+    if (fd < 0) {
+        return -1;
+    }
+    var packet: array<u8, 4096>;
+    var size: i64 = mem_len_cstr(head);
+    mem_copy(&packet[0], head as ptr<u8>, size);
+    if (frame_length > 0) {
+        mem_copy(&packet[size], frames, frame_length);
+    }
+    var received: i64 = -1;
+    if (send_wire(fd, &packet[0], size + frame_length)) {
+        received = receive_wire(fd, output, false);
+    }
+    net_close(fd);
+    return received;
+}
+
+fun wire_has(bytes: ptr<u8>, count: i64, frame: ptr<u8>, length: i64) -> bool {
+    for (var i: i64 = 0; i <= count - length; i++) {
+        if (mem_eq(bytes + i, frame, length)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun reject_case(port: u16, name: str, request: str, status: str, extra: str, output: ptr<u8>) {
+    var size: i64 = exchange(port, request, null, 0, output);
+    check(name, size > 0 && contains(output, size, status) && contains(output, size, extra) &&
+        !contains(output, size, "101 Switching Protocols"));
+}
+
+fun websocket_callback_error_tests(port: u16, output: ptr<u8>) {
+    var auth: str = "GET /error-authorize HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var rejected: str = "GET /error-promise HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var subclass: str = "GET /error-species HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var reenter: str = "GET /error-reenter HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var handler: str = "GET /error-handler HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var message: str = "GET /error-message HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    reject_case(port, "WebSocket authorization exception can report an error and return only HTTP 500",
+        auth, "HTTP/1.1 500 ", "", output);
+    reject_case(port, "WebSocket authorization Promise rejection reports its reason while returning HTTP 403",
+        rejected, "HTTP/1.1 403 ", "", output);
+    reject_case(port, "WebSocket observes Promise subclass authorization without evaluating Symbol.species",
+        subclass, "HTTP/1.1 403 ", "", output);
+    check("A reentrant WebSocket error listener can close the pending authorization endpoint",
+        exchange(port, reenter, null, 0, output) == 0);
+    var close_1011: array<u8, 4> = [136, 2, 3, 243];
+    var frame: array<u8, 7> = [129, 129, 1, 2, 3, 4, 121];
+    var n: i64 = exchange(port, handler, null, 0, output);
+    check("WebSocket connection callback error closes only the accepted connection",
+        n > 0 && contains(output, n, "HTTP/1.1 101 ") && wire_has(output, n, &close_1011[0], 4));
+    n = exchange(port, message, &frame[0], 7, output);
+    check("WebSocket message listener error sends 1011 after dispatching the remaining listeners",
+        n > 0 && contains(output, n, "HTTP/1.1 101 ") && wire_has(output, n, &close_1011[0], 4));
+    var summary: str = "GET /error-summary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    n = exchange(port, summary, null, 0, output);
+    check("WebSocket callback reports preserve their phase and exception and leave HTTP available", n > 0 &&
+        contains(output, n, "HTTP/1.1 200 ") && contains(output, n,
+        "authorize:synchronous authorization|authorize:rejected authorization|authorize:subclass authorization|authorize:close from error|handler:connection handler|message:message listener"));
+}
+
+fun late_close_reply_test(port: u16, output: ptr<u8>) {
+    var head: str = "GET /late-close HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var close_frame: array<u8, 4> = [136, 2, 3, 232];
+    var reply: array<u8, 22> = [129, 129, 1, 2, 3, 4, 96, 129, 129, 1, 2, 3, 4, 99, 136, 130, 1, 2, 3, 4, 2, 234];
+    var fd: i64 = connect_peer(port);
+    var count: i64 = 0;
+    var observed: bool = false;
+    if (fd >= 0 && send_wire(fd, head as ptr<u8>, mem_len_cstr(head))) {
+        while (count < 65536 && net_wait_readable(fd, IO_TIMEOUT) > 0) {
+            var n: i64 = net_recv_once(fd, output + count, 65536 - count, 0);
+            if (n <= 0) {
+                break;
+            }
+            count += n;
+            if (wire_has(output, count, &close_frame[0], 4)) {
+                observed = true;
+                break;
+            }
+        }
+    }
+    var sent: bool = false;
+    if (observed) {
+        time_sleep_ms(80);
+        sent = send_wire(fd, &reply[0], 22);
+        // The independent peer should remain open while Fig finishes its callback.
+        time_sleep_ms(5200);
+    }
+    if (fd >= 0) {
+        net_close(fd);
+    }
+    var summary: str = "GET /late-close-summary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    count = exchange(port, summary, null, 0, output);
+    check("WebSocket server finds a ready Close reply behind data after the event loop resumes",
+        observed && sent && count > 0 && contains(output, count, "1000/true"));
+}
+
+fun read_port(path: str, output: ptr<u8>) -> i64 {
+    var deadline: i64 = time_now_monotonic_ns() + 4000000000;
+    while (time_now_monotonic_ns() < deadline) {
+        var n: i64 = fs_read_all(path, output, 64);
+        if (n > 0) {
+            var port: i64 = 0;
+            for (var i: i64 = 0; i < n; i++) {
+                if (output[i] < 48 || output[i] > 57 || n > 5) {
+                    return -1;
+                }
+                port = port * 10 + (output[i] - 48) as i64;
+            }
+            return port;
+        }
+        time_sleep_ms(2);
+    }
+    return -1;
+}
+
+fun split_close(port: u16, output: ptr<u8>, valid: bool) -> bool {
+    var fd: i64 = connect_peer(port);
+    if (fd < 0) {
+        return false;
+    }
+    var first: array<u8, 8> = [136, 133, 1, 2, 3, 4, 2, 234];
+    var rest: array<u8, 3> = [225, 134, 173];
+    var expected: array<u8, 7> = [136, 5, 3, 232, 226, 130, 172];
+    var count: i64 = 7;
+    if (!valid) {
+        rest[0] = 252;
+        expected[1] = 2;
+        expected[3] = 239;
+        count = 4;
+    }
+    var ok: bool = send_wire(fd, HEAD as ptr<u8>, mem_len_cstr(HEAD)) && receive_wire(fd, output, true) > 0 &&
+        send_wire(fd, &first[0], 8) && net_wait_readable(fd, 30) == 0 && send_wire(fd, &rest[0], 3);
+    if (ok) {
+        var n: i64 = receive_wire(fd, output, false);
+        ok = n == count && mem_eq(output, &expected[0], count);
+    }
+    net_close(fd);
+    return ok;
+}
+
+fun oversized_fragments(port: u16, output: ptr<u8>) -> bool {
+    var fd: i64 = connect_peer(port);
+    if (fd < 0) {
+        return false;
+    }
+    var size: i64 = WEBSOCKET_MESSAGE_LIMIT;
+    var frame: array<u8, 14> = [2, 255, 0, 0, 0, 0, (size >> 24) as u8, (size >> 16) as u8,
+        (size >> 8) as u8, size as u8, 1, 2, 3, 4];
+    var chunk: array<u8, 16384>;
+    for (var i: i64 = 0; i < 16384; i++) {
+        chunk[i] = (i % 4 + 1) as u8;
+    }
+    var ok: bool = send_wire(fd, HEAD as ptr<u8>, mem_len_cstr(HEAD)) && receive_wire(fd, output, true) > 0 &&
+        send_wire(fd, &frame[0], 14);
+    while (ok && size > 0) {
+        var count: i64 = size;
+        if (count > 16384) {
+            count = 16384;
+        }
+        ok = send_wire(fd, &chunk[0], count);
+        size -= count;
+    }
+    var final_frame: array<u8, 7> = [128, 129, 1, 2, 3, 4, 1];
+    var close: array<u8, 4> = [136, 2, 3, 241];
+    if (ok && send_wire(fd, &final_frame[0], 7)) {
+        ok = receive_wire(fd, output, false) == 4 && mem_eq(output, &close[0], 4);
+    } else {
+        ok = false;
+    }
+    net_close(fd);
+    return ok;
+}
+
+fun wire_tests(port: u16, output: ptr<u8>) {
+    var input_frames: array<u8, 32> = [1, 130, 1, 2, 3, 4, 105, 103, 137, 129, 1, 2, 3, 4, 32,
+        128, 131, 1, 2, 3, 4, 109, 110, 108, 136, 130, 1, 2, 3, 4, 2, 234];
+    var echo: array<u8, 7> = [129, 5, 104, 101, 108, 108, 111];
+    var pong: array<u8, 3> = [138, 1, 33];
+    var closed: array<u8, 4> = [136, 2, 3, 232];
+    var n: i64 = exchange(port, HEAD, &input_frames[0], 32, output);
+    check("WebSocket 101 retains coalesced fragmented data, responds to Ping and confirms Close",
+        n > 0 && contains(output, n, "HTTP/1.1 101 Switching Protocols") &&
+        contains(output, n, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") &&
+        wire_has(output, n, &echo[0], 7) && wire_has(output, n, &pong[0], 3) &&
+        wire_has(output, n, &closed[0], 4));
+    var keep_alive_upgrade: str = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    n = exchange(port, keep_alive_upgrade, &input_frames[24], 8, output);
+    check("WebSocket upgrades a reused HTTP keep-alive connection",
+        n > 0 && contains(output, n, "ordinary HTTPHTTP/1.1 101") && wire_has(output, n, &closed[0], 4));
+    var secured: str = "GET /secure HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: Keep-Alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://fig.example\r\nAuthorization: Bearer fig\r\nSec-WebSocket-Protocol: first\r\nSec-WebSocket-Protocol: second\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    n = exchange(port, secured, &input_frames[24], 8, output);
+    check("WebSocket gates Origin and authorization, selects an offered protocol, and leaves extensions disabled",
+        n > 0 && contains(output, n, "Sec-WebSocket-Protocol: second\r\n") &&
+        !contains(output, n, "Sec-WebSocket-Extensions:") && wire_has(output, n, &closed[0], 4));
+    reject_case(port, "WebSocket rejects a disallowed Origin before 101",
+        "GET /secure HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://other.example\r\nAuthorization: Bearer fig\r\n\r\n",
+        "HTTP/1.1 403 ", "", output);
+    reject_case(port, "WebSocket rejects an unauthorized request before 101",
+        "GET /secure HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://fig.example\r\n\r\n",
+        "HTTP/1.1 403 ", "", output);
+    reject_case(port, "WebSocket rejects an unregistered path",
+        "GET /wrong HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 404 ", "", output);
+    reject_case(port, "WebSocket advertises the upgrade protocol and version in HTTP 426",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n",
+        "HTTP/1.1 426 ", "Connection: close, Upgrade\r\nContent-Length: 0\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n", output);
+    reject_case(port, "WebSocket rejects an invalid authority port before 101",
+        "GET /ws HTTP/1.1\r\nHost: localhost:70000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket rejects malformed base64 keys",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: !!!lIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket rejects a duplicate subprotocol across header rows",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: first, second\r\nSec-WebSocket-Protocol: third, second\r\n\r\n",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket rejects an HTTP body before upgrade",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 1\r\n\r\nx",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket requires Connection upgrade token",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket rejects a Host with path delimiters",
+        "GET /ws HTTP/1.1\r\nHost: localhost/inject\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 400 ", "", output);
+    reject_case(port, "WebSocket requires synchronous authorization",
+        "GET /async HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "HTTP/1.1 403 ", "", output);
+    var cancelled: str = "GET /cancel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    check("Closing connections from authorize aborts the pending WebSocket without writing a 101",
+        exchange(port, cancelled, null, 0, output) == 0);
+    var ordinary: str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nSec-WebSocket-Key: ignored\r\n\r\n";
+    n = exchange(port, ordinary, null, 0, output);
+    check("An ordinary HTTP request with an incidental WebSocket key still goes to the HTTP handler",
+        n > 0 && contains(output, n, "ordinary HTTP"));
+    var unmasked: array<u8, 3> = [129, 1, 120];
+    var invalid_close: array<u8, 7> = [136, 129, 1, 2, 3, 4, 2];
+    var protocol_error: array<u8, 4> = [136, 2, 3, 234];
+    var invalid_text: array<u8, 7> = [129, 129, 1, 2, 3, 4, 254];
+    var bad_utf8: array<u8, 4> = [136, 2, 3, 239];
+    n = exchange(port, HEAD, &unmasked[0], 3, output);
+    check("WebSocket rejects unmasked client frames with Close 1002",
+        n > 0 && wire_has(output, n, &protocol_error[0], 4));
+    n = exchange(port, HEAD, &invalid_close[0], 7, output);
+    check("WebSocket rejects a one-byte Close payload with Close 1002",
+        n > 0 && wire_has(output, n, &protocol_error[0], 4));
+    n = exchange(port, HEAD, &invalid_text[0], 7, output);
+    check("WebSocket rejects invalid UTF-8 text with Close 1007",
+        n > 0 && wire_has(output, n, &bad_utf8[0], 4));
+    check("WebSocket validates a Close reason split across TCP reads", split_close(port, output, true));
+    check("WebSocket rejects invalid UTF-8 in a split Close reason", split_close(port, output, false));
+    var huge: array<u8, 15> = [130, 255, 0, 0, 0, 0, 0, 64, 0, 1, 1, 2, 3, 4, 0];
+    var too_big: array<u8, 4> = [136, 2, 3, 241];
+    n = exchange(port, HEAD, &huge[0], 15, output);
+    check("WebSocket rejects a declared oversized message before buffering its body",
+        n > 0 && wire_has(output, n, &too_big[0], 4));
+    check("WebSocket caps the combined fragmented message and never delivers a truncated message",
+        oversized_fragments(port, output));
+    var pressure: str = "GET /pressure HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    var exhausted: array<u8, 4> = [136, 2, 3, 243];
+    n = exchange(port, pressure, null, 0, output);
+    check("WebSocket enforces its outgoing entry limit even for empty frames",
+        n > 0 && wire_has(output, n, &exhausted[0], 4));
+}
+
+fun shutdown_test(port: u16, output: ptr<u8>) {
+    var held: array<i64, 16>;
+    var ok: bool = true;
+    for (var i: i64 = 0; i < 16; i++) {
+        held[i] = connect_peer(port);
+        if (held[i] < 0 || !send_wire(held[i], HEAD as ptr<u8>, mem_len_cstr(HEAD))) {
+            ok = false;
+        } else {
+            var n: i64 = receive_wire(held[i], output, true);
+            ok = ok && n > 0 && contains(output, n, "HTTP/1.1 101 ");
+        }
+    }
+    check("WebSocket reserves 16 independent upgraded server connections", ok);
+    reject_case(port, "WebSocket cap rejects the next upgrade with 503", HEAD, "HTTP/1.1 503 ", "", output);
+    var n: i64 = exchange(port, "GET /shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", null, 0, output);
+    check("HTTP still serves regular requests when WebSocket slots are full",
+        n > 0 && contains(output, n, "ordinary HTTP"));
+    var all_closed: bool = true;
+    var going_away: array<u8, 4> = [136, 2, 3, 233];
+    var reply: array<u8, 8> = [136, 130, 1, 2, 3, 4, 2, 235];
+    for (var i: i64 = 0; i < 16; i++) {
+        if (held[i] >= 0) {
+            var ready: bool = net_wait_readable(held[i], IO_TIMEOUT) > 0;
+            var read: i64 = -1;
+            if (ready) {
+                read = net_recv_once(held[i], output, 65536, 0);
+            }
+            var replied: bool = read == 4 && mem_eq(output, &going_away[0], 4) &&
+                send_wire(held[i], &reply[0], 8);
+            all_closed = all_closed && replied;
+            net_close(held[i]);
+        } else {
+            all_closed = false;
+        }
+    }
+    check("server.close sends Close 1001 to each upgraded connection", all_closed);
+}
+
+fun peer_close_deadline_tests() {
+    var peer: ptr<WebSocketPeer> = new_peer();
+    var length: i64 = 32768;
+    var message: ptr<u8> = mem_alloc_zeroed(length);
+    var bytes: ptr<u8> = mem_alloc(HTTP_PIPELINE_LIMIT);
+    var drained: bool = false;
+    if (peer != null && message != null && bytes != null) {
+        var masked_close: array<u8, 8> = [136, 130, 1, 2, 3, 4, 2, 234];
+        mem_copy(bytes, &masked_close[0], 8);
+        var queued: bool = send_peer(peer, message, length, WS_PEER_BINARY);
+        var sent: i64 = peer_write(peer);
+        if (queued && sent > 0 && sent < length) {
+            peer_write_complete(peer);
+            peer_input(peer, bytes, 8);
+            bytes = null;
+            if (receive_peer(peer) && deref peer.received_close && deref peer.deadline == -1) {
+                while (sent <= length + 8 && !deref peer.sent_close) {
+                    var amount: i64 = peer_write(peer);
+                    if (amount <= 0 || deref peer.write_deadline < 0 || deref peer.deadline != -1) {
+                        break;
+                    }
+                    sent += amount;
+                    peer_write_complete(peer);
+                }
+                drained = sent == length + 8 && deref peer.sent_close && deref peer.deadline == -1 &&
+                    peer_should_end(peer);
+            }
+        }
+    }
+    check("Peer Close drains an active frame under the write deadline without a reply timeout", drained);
+    if (message != null) {
+        mem_free(message, length);
+    }
+    if (bytes != null) {
+        mem_free(bytes, HTTP_PIPELINE_LIMIT);
+    }
+    if (peer != null) {
+        free_peer(peer);
+    }
+    peer = new_peer();
+    var waiting: bool = false;
+    if (peer != null) {
+        close_peer(peer, 1000, null, 0);
+        if (peer_write(peer) == 4 && deref peer.write_deadline >= 0 && deref peer.deadline == -1) {
+            peer_write_complete(peer);
+            waiting = deref peer.deadline > time_now_monotonic_ns() && deref peer.write_deadline == -1 &&
+                !peer_should_end(peer);
+        }
+        free_peer(peer);
+    }
+    check("Server Close starts the peer-reply timeout only after the Close write completes", waiting);
+}
+
+fun peer_partial_write_budget_test() {
+    var peer: ptr<WebSocketPeer> = new_peer();
+    var length: i64 = 3145728;
+    var additional: i64 = length / 2;
+    var bytes: ptr<u8> = mem_alloc_zeroed(length);
+    var ok: bool = peer != null && bytes != null && send_peer(peer, bytes, length, WS_PEER_BINARY);
+    var written: i64 = 0;
+    while (ok && peer_buffered(peer) > additional) {
+        var amount: i64 = peer_write(peer);
+        ok = amount > 0;
+        if (ok) {
+            written += amount;
+            peer_write_complete(peer);
+        }
+    }
+    if (ok) {
+        var before: i64 = peer_buffered(peer);
+        ok = before > 0 && send_peer(peer, bytes, additional, WS_PEER_BINARY) &&
+            peer_buffered(peer) == before + additional;
+    }
+    while (ok && peer_buffered(peer) > 0) {
+        var amount: i64 = peer_write(peer);
+        ok = amount > 0;
+        if (ok) {
+            written += amount;
+            peer_write_complete(peer);
+        }
+    }
+    check("WebSocket admits a new message after a partially written frame frees send capacity",
+        ok && written == length + additional + 20 && peer_buffered(peer) == 0);
+    if (bytes != null) {
+        mem_free(bytes, length);
+    }
+    if (peer != null) {
+        free_peer(peer);
+    }
+}
+
+pub fun websocket_server_tests() {
+    var suite: ptr<TestState> = test_state();
+    peer_close_deadline_tests();
+    peer_partial_write_budget_test();
+    var fixture: str = "tests/websocket_server.js";
+    var self: array<str, 3> = [(deref suite.binary) as str, fixture, "self"];
+    var expected: str = "text and binary\nserver close\nlistener closed\n";
+    expect("Fig WebSocket client and server exchange text, binary and a clean close", &self[0], 3,
+        expected as ptr<u8>, mem_len_cstr(expected), 0, "");
+    var force: array<str, 3> = [(deref suite.binary) as str, fixture, "force"];
+    var forced: str = "force closing\nforce closed\n";
+    expect("closeAllConnections exposes CLOSING before its abnormal close event", &force[0], 3,
+        forced as ptr<u8>, mem_len_cstr(forced), 0, "");
+    var unhandled: array<str, 3> = [(deref suite.binary) as str, fixture, "unhandled"];
+    expect("WebSocket preserves the uncaught authorization exception when the server has no error listener",
+        &unhandled[0], 3, "" as ptr<u8>, 0, 1, "unhandled WebSocket authorization");
+    unhandled[2] = "unhandled-message";
+    expect("WebSocket preserves the uncaught message exception when the server has no error listener",
+        &unhandled[0], 3, "" as ptr<u8>, 0, 1, "unhandled WebSocket message");
+    unhandled[2] = "unhandled-async-message";
+    expect("WebSocket preserves an unhandled async message rejection with no server error listener",
+        &unhandled[0], 3, "" as ptr<u8>, 0, 1, "unhandled async WebSocket message");
+    var async_errors: array<str, 3> = [(deref suite.binary) as str, fixture, "async-errors"];
+    var async_output: str = "async WebSocket errors isolated\n";
+    expect("WebSocket contains async handler failures and preserves a replacement after late rejection",
+        &async_errors[0], 3, async_output as ptr<u8>, mem_len_cstr(async_output), 0, "");
+    unhandled[2] = "observer-error";
+    expect("WebSocket authorization preserves a rejection handler exception",
+        &unhandled[0], 3, "" as ptr<u8>, 0, 1, "authorization listener failed");
+    unhandled[2] = "removed-observer";
+    expect("WebSocket authorization preserves a delayed rejection after listener removal",
+        &unhandled[0], 3, "" as ptr<u8>, 0, 1, "unhandled authorization after listener removal");
+    var dynamic: array<str, 3> = [(deref suite.binary) as str, fixture, "dynamic-errors"];
+    var dynamic_output: str = "dynamic authorization\ndynamic message\n";
+    expect("WebSocket reports callback failures to error listeners installed by those callbacks",
+        &dynamic[0], 3, dynamic_output as ptr<u8>, mem_len_cstr(dynamic_output), 0, "");
+    var ready_path: str = join(deref suite.directory as str, "ws-ready") as str;
+    var out_path: str = join(deref suite.directory as str, "ws-out") as str;
+    var err_path: str = join(deref suite.directory as str, "ws-err") as str;
+    var out_fd: i64 = create(out_path);
+    var err_fd: i64 = create(err_path);
+    var pid: i64 = -1;
+    if (out_fd >= 0 && err_fd >= 0) {
+        var command: array<str, 3> = [(deref suite.binary) as str, fixture, ready_path];
+        pid = spawn(&command[0], 3, out_fd, err_fd);
+    }
+    if (out_fd >= 0) {
+        io_close(out_fd);
+    }
+    if (err_fd >= 0) {
+        io_close(err_fd);
+    }
+    var port: i64 = -1;
+    var output: ptr<u8> = deref suite.output;
+    if (pid >= 0) {
+        port = read_port(ready_path, output);
+    }
+    check("WebSocket fixture binds a real TCP socket", port > 0 && port <= 65535);
+    if (port > 0 && port <= 65535) {
+        wire_tests(port as u16, output);
+        websocket_callback_error_tests(port as u16, output);
+        late_close_reply_test(port as u16, output);
+        shutdown_test(port as u16, output);
+    }
+    if (pid >= 0) {
+        var status: i32 = wait(pid, 3000);
+        check("WebSocket listener drains endpoints and its process exits", status == 0);
+        if (status != 0) {
+            var n: i64 = fs_read_all(err_path, output, 65536);
+            if (n > 0) {
+                println("WebSocket fixture exited {} with {} stderr bytes", status, n);
+            }
+        }
+    }
+    remove(ready_path);
+    remove(out_path);
+    remove(err_path);
+}
