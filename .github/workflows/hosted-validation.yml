@@ -1,0 +1,114 @@
+name: Hosted Fig validation
+
+on:
+  push:
+    branches: [main, 'fig/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: hosted-fig-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      JSRT_JSC_BUILD_JOBS: '4'
+      VEX_WAVEC: ./tools/vex-wavec
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl golang-go libarchive-dev \
+            libcurl4-openssl-dev libicu-dev libssl-dev libtalloc2 ninja-build \
+            openssl patch ruby valgrind
+
+      - name: Install the pinned Wave and Vex toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          wave_asset=wave-v0.2.1-pre-beta-x86_64-linux-gnu.tar.gz
+          vex_asset=vex-v0.0.2-beta-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/wavefnd/Wave/releases/download/v0.2.1-pre-beta/$wave_asset" -o "$wave_asset"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/wavefnd/Vex/releases/download/v0.0.2-beta/$vex_asset" -o "$vex_asset"
+          printf '%s  %s\n' \
+            '4e5daf46a93414e00b8ea073eda09e4b7aa7d248cc03f2aeb965a36fc9b0fef0' "$wave_asset" \
+            '69303e5d9ce5f1b07056c3c95b0181dca836e64e9ab7fc2a00601694b13af906' "$vex_asset" |
+            sha256sum --check
+          tar -xzf "$wave_asset"
+          tar -xzf "$vex_asset"
+          printf '%s\n' "$PWD/${wave_asset%.tar.gz}" "$PWD/${vex_asset%.tar.gz}" >> "$GITHUB_PATH"
+
+      - name: Restore the matching engine
+        id: engine-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            target/engines/jsc-module-2.54.1
+            target/engine-source/webkitgtk-2.54.1/Source/JavaScriptCore/COPYING.LIB
+          key: fig-jsc-ubuntu-26.04-x64-${{ hashFiles('native/engine/**', 'native/cpp/jsc_module_api.cpp', 'native/include/jsrt_modules.h', 'tools/engine_build.wave') }}
+
+      - name: Build JavaScriptCore and the Fig bridge
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: ./bootstrap.sh engine-build
+
+      - name: Select the engine for validation
+        run: |
+          shopt -s nullglob
+          libraries=(target/engines/jsc-module-2.54.1/candidate-*/libJavaScriptCore.so)
+          test "${#libraries[@]}" -eq 1
+          test -f "${libraries[0]}"
+          test -s target/engine-source/webkitgtk-2.54.1/Source/JavaScriptCore/COPYING.LIB
+          printf 'JSRT_JSC_LIBRARY=%s/%s\n' "$PWD" "${libraries[0]}" >> "$GITHUB_ENV"
+
+      - name: Cache the built engine and license
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            target/engines/jsc-module-2.54.1
+            target/engine-source/webkitgtk-2.54.1/Source/JavaScriptCore/COPYING.LIB
+          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
+
+      - name: Build Fig and run the TCP regression suite
+        run: ./bootstrap.sh build --require-tcp --probe-worker-termination
+
+      - name: Run the independent test entry point
+        run: ./bootstrap.sh test --require-tcp --probe-worker-termination
+
+      - name: Build the locked Vex package
+        run: |
+          vex fetch --locked --offline
+          vex check --locked --offline
+          vex build --locked --offline
+          cmp target/native/fig target/vex/fig
+          ./target/native/fig --info
+
+      - name: Check the Worker lifecycle with Valgrind
+        run: ./bootstrap.sh worker-leaks 256
+
+      - name: Validate the release, public npm integration, and deployment
+        run: ./bootstrap.sh release --require-tcp --probe-worker-termination
+
+      - name: Validate the bundle on supported Ubuntu root filesystems
+        run: |
+          shopt -s nullglob
+          archives=(target/dist/fig-linux-x86_64-*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          ./bootstrap.sh linux-check --archive "${archives[0]}" --image 26.04
+          ./bootstrap.sh linux-check --archive "${archives[0]}" --image 26.10

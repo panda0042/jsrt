@@ -93,6 +93,12 @@ Additional checks are available when relevant to a change:
 See [engine source and patches](docs/engine-source.md) for engine details and
 [distribution](docs/distribution.md) for release and deployment commands.
 
+GitHub's hosted validation uses an Ubuntu 26.04 runner and builds the matching
+JavaScriptCore bridge. It runs the TCP suite through both entry points, checks
+the locked Vex build, and validates the release and deployment paths. The
+manual compatibility matrix accepts separately provisioned engines on a
+self-hosted runner.
+
 ## Project layout
 
 | Directory | Purpose |

@@ -165,7 +165,8 @@ pub fun build_engine() -> i32 {
         cleanup(output as str);
         return result;
     }
-    var build: array<str, 7> = ["cmake", "--build", BUILD, "--target", "JavaScriptCore", "--parallel", "2"];
+    var jobs: str = env("JSRT_JSC_BUILD_JOBS", "2") as str;
+    var build: array<str, 7> = ["cmake", "--build", BUILD, "--target", "JavaScriptCore", "--parallel", jobs];
     result = run_with_local_tools(&build[0], 7);
     if (result == 0) {
         println("Candidate engine: {}/libJavaScriptCore.so", output as str);
