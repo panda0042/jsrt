@@ -130,11 +130,13 @@ pub fun build_engine() -> i32 {
     if (result != 0) {
         return result;
     }
-    if (!ensure_directory("target/engines/jsc-module-2.54.1")) {
+    if (!ensure_directory("target/engines") || !ensure_directory("target/engines/jsc-module-2.54.1")) {
+        println("Cannot create the candidate engine directory under target/engines");
         return 1;
     }
     var output: ptr<u8> = private_directory("target/engines/jsc-module-2.54.1", "candidate-");
     if (output == null) {
+        println("Cannot allocate a private output directory for the engine build");
         return 1;
     }
     var configure: array<str, 28> = ["cmake", "-S", SOURCE, "-B", BUILD, "-G", "Ninja", "-DPORT=JSCOnly",
